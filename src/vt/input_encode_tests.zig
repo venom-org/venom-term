@@ -1,10 +1,18 @@
+//! Key and mouse encoding tests through `Vt.encodeKey` and `Vt.encodeMouse`.
 const std = @import("std");
-const Vt = @import("vt.zig").Vt;
+const Vt = @import("root.zig").Vt;
 const a = std.testing.allocator;
 const Key = Vt.Input.Key;
 const Mouse = Vt.Input.Mouse;
 fn key(cp: u21) Key {
-    return .{ .codepoint = cp, .text = null, .shifted = null, .base_layout = null, .mods = .{}, .action = .press };
+    return .{
+        .codepoint = cp,
+        .text = null,
+        .shifted = null,
+        .base_layout = null,
+        .mods = .{},
+        .action = .press,
+    };
 }
 fn expectKey(vt: Vt, k: Key, expected: []const u8) !void {
     const bytes = try vt.encodeKey(a, k);
@@ -104,12 +112,22 @@ test "pixel mouse geometry, errors and restored tracking after resize" {
     var vt = try Vt.init(a, .{ .cols = 10, .rows = 10 });
     defer vt.deinit();
     try vt.feed("\x1b[?1000h\x1b[?1016h");
-    const m: Mouse = .{ .x = 2, .y = 3, .button = .left, .action = .press, .mods = .{ .ctrl = true, .alt = true, .shift = true } };
+    const m: Mouse = .{
+        .x = 2,
+        .y = 3,
+        .button = .left,
+        .action = .press,
+        .mods = .{ .ctrl = true, .alt = true, .shift = true },
+    };
     try std.testing.expectError(error.Unavailable, vt.encodeMouse(a, m, .{}));
     const bytes = try vt.encodeMouse(a, m, .{ .cell_width = 8, .cell_height = 16 });
     defer a.free(bytes);
     try std.testing.expectEqualStrings("\x1b[<28;17;49M", bytes);
-    const precise = try vt.encodeMouse(a, m, .{ .cell_width = 8, .cell_height = 16, .pixel = .{ .x = 19, .y = 52 } });
+    const precise = try vt.encodeMouse(a, m, .{
+        .cell_width = 8,
+        .cell_height = 16,
+        .pixel = .{ .x = 19, .y = 52 },
+    });
     defer a.free(precise);
     try std.testing.expectEqualStrings("\x1b[<28;20;53M", precise);
     try vt.resize(20, 20);
@@ -160,7 +178,11 @@ test "legacy mouse formats, invalid coordinates and pixel boundary" {
     m.x = 9;
     m.y = 9;
     try vt.feed("\x1b[?1016h");
-    const bytes = try vt.encodeMouse(a, m, .{ .cell_width = 8, .cell_height = 16, .pixel = .{ .x = 79, .y = 159 } });
+    const bytes = try vt.encodeMouse(a, m, .{
+        .cell_width = 8,
+        .cell_height = 16,
+        .pixel = .{ .x = 79, .y = 159 },
+    });
     defer a.free(bytes);
     try std.testing.expectEqualStrings("\x1b[<0;80;160M", bytes);
 }
@@ -187,7 +209,25 @@ test "kitty functional keys never leak as text into legacy panes" {
     try expectKey(vt, ctrl, "");
     ctrl.action = .release;
     try expectKey(vt, ctrl, "");
-    for ([_]u21{ 57441, 57443, 57444, 57445, 57446, 57447, 57448, 57449, 57450, 57451, 57452, 57453, 57454, 57358, 57360, 57428, 57440 }) |cp| {
+    for ([_]u21{
+        57441,
+        57443,
+        57444,
+        57445,
+        57446,
+        57447,
+        57448,
+        57449,
+        57450,
+        57451,
+        57452,
+        57453,
+        57454,
+        57358,
+        57360,
+        57428,
+        57440,
+    }) |cp| {
         try expectKey(vt, key(cp), "");
     }
     // Requested by the pane: report all keys (flag 8) and event types (2).
@@ -244,4 +284,83 @@ test "Shift that made the text is consumed, so a disambiguate pane gets the text
     // Legacy panes are unchanged.
     try vt.feed("\x1b[=0u");
     try expectKey(vt, k, ":");
+}
+
+test "a non-Latin key encodes as its Latin base-layout key" {
+    var vt = try Vt.init(a, .{});
+    defer vt.deinit();
+    // Ctrl+с on a Russian layout, with the C key as its base.
+    var k = key(0x441);
+    k.mods.ctrl = true;
+    k.base_layout = 'c';
+    const Case = struct { flags: []const u8, want: []const u8 };
+    for ([_]Case{
+        .{ .flags = "", .want = "\x03" },
+        .{ .flags = "\x1b[>1u", .want = "\x1b[1089;5u" },
+        .{ .flags = "\x1b[=5u", .want = "\x1b[1089::99;5u" },
+    }) |case| {
+        try vt.feed(case.flags);
+        try expectKey(vt, k, case.want);
+    }
+}
+
+test "keypad keys: application and numeric keypad modes" {
+    var vt = try Vt.init(a, .{});
+    defer vt.deinit();
+    const Keypad = Vt.Input.Keypad;
+    const Case = struct { pad: Keypad, cp: u21, app: []const u8 };
+    const cases = [_]Case{
+        .{ .pad = .zero, .cp = '0', .app = "\x1bOp" },
+        .{ .pad = .one, .cp = '1', .app = "\x1bOq" },
+        .{ .pad = .two, .cp = '2', .app = "\x1bOr" },
+        .{ .pad = .three, .cp = '3', .app = "\x1bOs" },
+        .{ .pad = .four, .cp = '4', .app = "\x1bOt" },
+        .{ .pad = .five, .cp = '5', .app = "\x1bOu" },
+        .{ .pad = .six, .cp = '6', .app = "\x1bOv" },
+        .{ .pad = .seven, .cp = '7', .app = "\x1bOw" },
+        .{ .pad = .eight, .cp = '8', .app = "\x1bOx" },
+        .{ .pad = .nine, .cp = '9', .app = "\x1bOy" },
+        .{ .pad = .decimal, .cp = '.', .app = "\x1bOn" },
+        .{ .pad = .add, .cp = '+', .app = "\x1bOk" },
+        .{ .pad = .subtract, .cp = '-', .app = "\x1bOm" },
+        .{ .pad = .multiply, .cp = '*', .app = "\x1bOj" },
+        .{ .pad = .divide, .cp = '/', .app = "\x1bOo" },
+        // The pinned backend sends the character where xterm sends ESC O X.
+        .{ .pad = .equal, .cp = '=', .app = "=" },
+        .{ .pad = .enter, .cp = '\r', .app = "\x1bOM" },
+    };
+    for (cases) |case| {
+        var k = key(case.cp);
+        k.keypad = case.pad;
+        try vt.feed("\x1b[?1035l\x1b=");
+        try expectKey(vt, k, case.app);
+        // Numeric mode: the key's own character.
+        try vt.feed("\x1b>");
+        var buf: [4]u8 = undefined;
+        const n = try std.unicode.utf8Encode(case.cp, &buf);
+        try expectKey(vt, k, buf[0..n]);
+    }
+}
+
+test "mouse buttons: middle, right and the four wheel directions; extra is unavailable" {
+    var vt = try Vt.init(a, .{});
+    defer vt.deinit();
+    try vt.feed("\x1b[?1000h\x1b[?1006h");
+    const Button = @FieldType(Mouse, "button");
+    const Case = struct { button: Button, press: []const u8 };
+    for ([_]Case{
+        .{ .button = .middle, .press = "\x1b[<1;3;4M" },
+        .{ .button = .right, .press = "\x1b[<2;3;4M" },
+        .{ .button = .wheel_up, .press = "\x1b[<64;3;4M" },
+        .{ .button = .wheel_down, .press = "\x1b[<65;3;4M" },
+        .{ .button = .wheel_left, .press = "\x1b[<66;3;4M" },
+        .{ .button = .wheel_right, .press = "\x1b[<67;3;4M" },
+    }) |case| {
+        const m: Mouse = .{ .x = 2, .y = 3, .button = case.button, .action = .press, .mods = .{} };
+        try expectMouse(vt, m, case.press);
+    }
+    const right: Mouse = .{ .x = 2, .y = 3, .button = .right, .action = .release, .mods = .{} };
+    try expectMouse(vt, right, "\x1b[<2;3;4m");
+    const extra: Mouse = .{ .x = 2, .y = 3, .button = .extra, .action = .press, .mods = .{} };
+    try std.testing.expectError(error.Unavailable, vt.encodeMouse(a, extra, .{}));
 }

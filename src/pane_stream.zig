@@ -32,6 +32,21 @@ pub const Kind = struct {
 /// The `HELLO` capability that offers pane streams.
 pub const capability = "venomx.pane_stream";
 
+/// Layouts of the binary frames, big-endian. SNAPSHOT: u32 snapshot number,
+/// u64 offset, then a prefix chunk. PTY: u64 offset, then pane output.
+/// SCROLLBACK: u32 snapshot number, u32 epoch, u64 end row, u32 rows, a flags
+/// byte, then a history chunk.
+const wire = struct {
+    const snapshot_header = 12;
+    const pty_header = 8;
+    const scrollback_flags = 20;
+    const scrollback_header = 21;
+    /// SCROLLBACK flag: the last chunk of the backfill.
+    const last: u8 = 1;
+    /// SCROLLBACK flag, read with `last`: the backfill stopped early.
+    const aborted: u8 = 2;
+};
+
 pub const Size = Vt.Size;
 /// One queued C→S frame. The stream owns it until `flush` has sent it.
 pub const Out = struct {
@@ -76,6 +91,37 @@ pub const Passthrough = struct {
     feed: *const fn (ctx: *anyopaque, bytes: []const u8, clipboard: bool) anyerror!void,
 };
 
+/// The colours a screen paints for a pane: what the server tells a program
+/// that asks for them (default foreground, background, cursor and, with a
+/// palette, ANSI 0 to 15). A null member is unknown and goes unanswered.
+/// On the wire each colour is `#rrggbb` and `palette` is an array of 16.
+pub const Colors = struct {
+    fg: ?[3]u8 = null,
+    bg: ?[3]u8 = null,
+    cursor: ?[3]u8 = null,
+    palette: ?[16][3]u8 = null,
+
+    pub fn jsonStringify(self: Colors, jw: anytype) !void {
+        try jw.beginObject();
+        inline for (.{ "fg", "bg", "cursor" }) |key| if (@field(self, key)) |rgb| {
+            try jw.objectField(key);
+            try jw.write(hex(rgb));
+        };
+        if (self.palette) |palette| {
+            try jw.objectField("palette");
+            try jw.beginArray();
+            for (palette) |rgb| try jw.write(hex(rgb));
+            try jw.endArray();
+        }
+        try jw.endObject();
+    }
+    fn hex(rgb: [3]u8) [7]u8 {
+        var out: [7]u8 = undefined;
+        _ = std.fmt.bufPrint(&out, "#{x:0>2}{x:0>2}{x:0>2}", .{ rgb[0], rgb[1], rgb[2] }) catch unreachable;
+        return out;
+    }
+};
+
 const Settling = struct { since: i64, epoch: u64, pane: Size, viewport: Size };
 
 pub const PaneStream = struct {
@@ -91,6 +137,11 @@ pub const PaneStream = struct {
     /// The host terminal's cell size in pixels, sent as `ATTACH.cell`.
     /// Set it with `setCell`.
     cell: ?Vt.CellSize = null,
+    /// The colours this client paints the pane in, sent in `ATTACH` and, when
+    /// they change, in `RESIZE`. Set it with `setColors`.
+    colors: ?Colors = null,
+    /// The colours last sent in ATTACH or RESIZE.
+    reported_colors: ?Colors = null,
     /// Set before `attach`, with `formats = &.{.vt}` and `passthrough`, for a
     /// raw stream. `fallback` sets it back to `emulate`.
     mode: Mode = .emulate,
@@ -137,9 +188,21 @@ pub const PaneStream = struct {
     generation: u64 = 1,
 
     /// `id` is the odd stream ID the caller picked for this attach.
-    pub fn init(a: std.mem.Allocator, pane: []const u8, id: u32, size: Size, history: u64) !PaneStream {
+    pub fn init(
+        a: std.mem.Allocator,
+        pane: []const u8,
+        id: u32,
+        size: Size,
+        history: u64,
+    ) !PaneStream {
         if (id % 2 == 0 or size.cols == 0 or size.rows == 0) return error.InvalidParams;
-        return .{ .a = a, .pane = try a.dupe(u8, pane), .id = id, .size = size, .history = history };
+        return .{
+            .a = a,
+            .pane = try a.dupe(u8, pane),
+            .id = id,
+            .size = size,
+            .history = history,
+        };
     }
     pub fn deinit(self: *PaneStream) void {
         if (self.decoder) |*d| d.deinit();
@@ -153,7 +216,11 @@ pub const PaneStream = struct {
         self.a.free(self.pane);
     }
     fn queue(self: *PaneStream, kind: u16, value: anytype) !void {
-        const payload = try std.json.Stringify.valueAlloc(self.a, value, .{ .emit_null_optional_fields = false });
+        const payload = try std.json.Stringify.valueAlloc(
+            self.a,
+            value,
+            .{ .emit_null_optional_fields = false },
+        );
         errdefer self.a.free(payload);
         try self.outbox.append(self.a, .{ .kind = kind, .payload = payload });
     }
@@ -170,9 +237,20 @@ pub const PaneStream = struct {
     /// still can; otherwise it answers with a fresh snapshot.
     pub fn attach(self: *PaneStream, @"resume": ?Resume) !void {
         var names: [2][]const u8 = undefined;
-        try self.queue(Kind.attach, .{ .pane = self.pane, .mode = @tagName(self.mode), .formats = self.formatNames(&names), .size = self.size, .history = self.history, .claim = self.claim, .@"resume" = @"resume", .cell = self.cell });
+        try self.queue(Kind.attach, .{
+            .pane = self.pane,
+            .mode = @tagName(self.mode),
+            .formats = self.formatNames(&names),
+            .size = self.size,
+            .history = self.history,
+            .claim = self.claim,
+            .@"resume" = @"resume",
+            .cell = self.cell,
+            .colors = self.colors,
+        });
         self.phase = .attaching;
         self.reported = self.size;
+        self.reported_colors = self.colors;
     }
     /// Reconnect: reuse the emulator state and ask to resume on stream `id`.
     pub fn reattach(self: *PaneStream, id: u32) !void {
@@ -182,14 +260,21 @@ pub const PaneStream = struct {
         self.discarding = false;
         if (self.decoder) |*d| d.deinit();
         self.decoder = null;
-        const resumable = (self.vt != null or self.mode == .raw) and self.source != null and self.phase == .live;
-        try self.attach(if (resumable) .{ .source = self.source.?, .offset = self.offset } else null);
+        const resumable = (self.vt != null or self.mode == .raw) and self.source != null and
+            self.phase == .live;
+        try self.attach(
+            if (resumable) .{ .source = self.source.?, .offset = self.offset } else null,
+        );
     }
     /// Hand the queued C→S frames to `send`, oldest first. A frame leaves the
     /// outbox before it is freed, so when `send` fails part-way the stream
     /// still owns exactly the frames not yet sent; freeing in a `defer` and
     /// clearing afterwards would free them twice on an error.
-    pub fn flush(self: *PaneStream, ctx: anytype, comptime send: fn (@TypeOf(ctx), u32, Out) anyerror!void) !void {
+    pub fn flush(
+        self: *PaneStream,
+        ctx: anytype,
+        comptime send: fn (@TypeOf(ctx), u32, Out) anyerror!void,
+    ) !void {
         var sent: usize = 0;
         defer {
             for (self.outbox.items[0..sent]) |o| o.deinit(self.a);
@@ -223,6 +308,13 @@ pub const PaneStream = struct {
         self.cell = known;
         if (known != null and self.writer) try self.requestResync(.cell);
     }
+    /// Record the colours this client paints the pane in; null, or no member
+    /// known, means none. A writer past the handshake sends a change in
+    /// `RESIZE`, with no resync: the screen it shows stays valid.
+    pub fn setColors(self: *PaneStream, colors: ?Colors) !void {
+        self.colors = if (colors) |c| (if (std.meta.eql(c, Colors{})) null else c) else null;
+        try self.report();
+    }
     /// Stop passing through and render as an emulating client.
     pub fn fallback(self: *PaneStream) !void {
         self.mode = .emulate;
@@ -236,9 +328,18 @@ pub const PaneStream = struct {
         try self.requestResync(.size);
     }
     fn report(self: *PaneStream) !void {
-        if (!self.writer or self.phase == .attaching or self.phase == .closed or std.meta.eql(self.size, self.reported)) return;
-        try self.queue(Kind.resize, self.size);
+        if (!self.writer or self.phase == .attaching or self.phase == .closed) return;
+        const recolored = !std.meta.eql(self.colors, self.reported_colors);
+        if (std.meta.eql(self.size, self.reported) and !recolored) return;
+        // Colours that are no longer known go as an empty object.
+        const colors: ?Colors = if (recolored) self.colors orelse .{} else null;
+        try self.queue(Kind.resize, .{
+            .cols = self.size.cols,
+            .rows = self.size.rows,
+            .colors = colors,
+        });
         self.reported = self.size;
+        self.reported_colors = self.colors;
     }
     /// Ask for a fresh snapshot. Discards PTY until the server's RESYNC.
     pub fn requestResync(self: *PaneStream, cause: ResyncCause) !void {
@@ -248,7 +349,13 @@ pub const PaneStream = struct {
         // `claim` it could take the pane's size from the active writer, and
         // that reflow would abort the other writer's backfill in turn.
         const claim: ?bool = if (cause == .backfill) false else null;
-        try self.queue(Kind.resync, .{ .mode = @tagName(self.mode), .formats = self.formatNames(&names), .history = self.history, .claim = claim, .cell = self.cell });
+        try self.queue(Kind.resync, .{
+            .mode = @tagName(self.mode),
+            .formats = self.formatNames(&names),
+            .history = self.history,
+            .claim = claim,
+            .cell = self.cell,
+        });
         self.discarding = true;
         self.resyncs += 1;
         self.last_resync = cause;
@@ -258,7 +365,8 @@ pub const PaneStream = struct {
         // A snapshot taken on the alternate screen has no history and would
         // replace the rows this client has. Leaving it starts a new epoch, so
         // recovery then waits out the settle time as usual.
-        return self.backfill == .aborted and self.history_wanted and self.phase == .live and !self.discarding and self.vt.?.screen() == .primary;
+        return self.backfill == .aborted and self.history_wanted and self.phase == .live and
+            !self.discarding and self.vt.?.screen() == .primary;
     }
     /// Once per transport turn: ask for history again after an aborted, stale
     /// or unresumed backfill, once nothing has
@@ -269,12 +377,19 @@ pub const PaneStream = struct {
             self.settling = null;
             return;
         }
-        const seen: Settling = .{ .since = now, .epoch = self.vt.?.rows().epoch, .pane = self.pane_size, .viewport = self.size };
+        const seen: Settling = .{
+            .since = now,
+            .epoch = self.vt.?.rows().epoch,
+            .pane = self.pane_size,
+            .viewport = self.size,
+        };
         const last = self.settling orelse {
             self.settling = seen;
             return;
         };
-        if (last.epoch != seen.epoch or !std.meta.eql(last.pane, seen.pane) or !std.meta.eql(last.viewport, seen.viewport)) {
+        if (last.epoch != seen.epoch or !std.meta.eql(last.pane, seen.pane) or
+            !std.meta.eql(last.viewport, seen.viewport))
+        {
             self.settling = seen;
             return;
         }
@@ -327,7 +442,9 @@ pub const PaneStream = struct {
             Kind.close => {
                 const parsed = std.json.parseFromSlice(Value, self.a, payload, .{}) catch null;
                 defer if (parsed) |p| p.deinit();
-                try self.close(if (parsed) |p| string(p.value, "reason") orelse "closed" else "closed");
+                try self.close(
+                    if (parsed) |p| string(p.value, "reason") orelse "closed" else "closed",
+                );
             },
             Kind.err => {
                 const parsed = std.json.parseFromSlice(Value, self.a, payload, .{}) catch null;
@@ -344,16 +461,23 @@ pub const PaneStream = struct {
         const v = parsed.value;
         const source = string(v, "source") orelse return error.BadFrame;
         const format_name = string(v, "format") orelse return error.BadFrame;
-        self.format = if (std.mem.eql(u8, format_name, Vt.ghostty_format)) .ghostty else if (std.mem.eql(u8, format_name, Vt.vt_format)) .vt else return error.BadFrame;
-        if (self.mode == .raw and (self.format != .vt or !std.mem.eql(u8, string(v, "mode") orelse "", "raw"))) return error.BadFrame;
+        self.format = if (std.mem.eql(u8, format_name, Vt.ghostty_format))
+            .ghostty
+        else if (std.mem.eql(u8, format_name, Vt.vt_format))
+            .vt
+        else
+            return error.BadFrame;
+        if (self.mode == .raw and
+            (self.format != .vt or !std.mem.eql(u8, string(v, "mode") orelse "", "raw"))) return error.BadFrame;
         const owned = try self.a.dupe(u8, source);
         if (self.source) |old| self.a.free(old);
         self.source = owned;
         self.writer = boolean(v, "input") orelse false;
-        self.clipboard = self.writer and !std.mem.eql(u8, string(v, "raw_clipboard") orelse "external", "off");
+        self.clipboard = self.writer and
+            !std.mem.eql(u8, string(v, "raw_clipboard") orelse "external", "off");
         if (field(v, "size")) |sz| self.pane_size = try parseSize(sz);
         if (boolean(v, "resumed") orelse false) {
-            const at = try uint(field(v, "offset") orelse return error.BadFrame);
+            const at = try req(v, "offset");
             if ((self.vt == null and self.mode != .raw) or at != self.offset) return error.BadFrame;
             self.phase = .live;
             // Unfinished backfill is not resumed: nothing follows.
@@ -366,7 +490,9 @@ pub const PaneStream = struct {
             self.snap = 0;
             self.prefix.clearRetainingCapacity();
         }
-        if (self.mode == .raw and self.phase == .live and !std.meta.eql(self.size, self.pane_size)) {
+        if (self.mode == .raw and self.phase == .live and
+            !std.meta.eql(self.size, self.pane_size))
+        {
             try self.fallback();
             return;
         }
@@ -376,7 +502,7 @@ pub const PaneStream = struct {
     }
     fn onSnapshot(self: *PaneStream, payload: []const u8) !void {
         if (self.discarding) return;
-        if (self.phase != .snapshot or payload.len < 12) return error.BadFrame;
+        if (self.phase != .snapshot or payload.len < wire.snapshot_header) return error.BadFrame;
         const snap = std.mem.readInt(u32, payload[0..4], .big);
         if (snap != self.snap) {
             // First chunk of a new snapshot: earlier partial state is stale.
@@ -387,7 +513,7 @@ pub const PaneStream = struct {
             self.prefix.clearRetainingCapacity();
             if (self.format == .ghostty) self.decoder = try Vt.Decoder.init(self.a, .{});
         }
-        const bytes = payload[12..];
+        const bytes = payload[wire.snapshot_header..];
         if (self.decoder) |d| try d.feedPrefix(bytes) else try self.prefix.appendSlice(self.a, bytes);
     }
     fn onReady(self: *PaneStream, payload: []const u8) !void {
@@ -396,7 +522,7 @@ pub const PaneStream = struct {
         const parsed = try std.json.parseFromSlice(Value, self.a, payload, .{});
         defer parsed.deinit();
         const v = parsed.value;
-        const snap = try uint(field(v, "snap") orelse return error.BadFrame);
+        const snap = try req(v, "snap");
         if (snap != self.snap) {
             // A snapshot whose prefix fits in no chunk still has a number.
             if (snap < self.snap or self.decoder != null or self.prefix.items.len != 0) return error.BadFrame;
@@ -404,14 +530,14 @@ pub const PaneStream = struct {
             if (self.format == .ghostty) self.decoder = try Vt.Decoder.init(self.a, .{});
         }
         const meta: Vt.Ready = .{
-            .epoch = try uint(field(v, "epoch") orelse return error.BadFrame),
-            .oldest = try uint(field(v, "oldest") orelse return error.BadFrame),
-            .top = try uint(field(v, "top") orelse return error.BadFrame),
-            .active = try uint(field(v, "active") orelse return error.BadFrame),
-            .cols = std.math.cast(u16, try uint(field(v, "cols") orelse return error.BadFrame)) orelse return error.BadFrame,
-            .rows = std.math.cast(u16, try uint(field(v, "rows") orelse return error.BadFrame)) orelse return error.BadFrame,
+            .epoch = try req(v, "epoch"),
+            .oldest = try req(v, "oldest"),
+            .top = try req(v, "top"),
+            .active = try req(v, "active"),
+            .cols = std.math.cast(u16, try req(v, "cols")) orelse return error.BadFrame,
+            .rows = std.math.cast(u16, try req(v, "rows")) orelse return error.BadFrame,
         };
-        const offset = try uint(field(v, "offset") orelse return error.BadFrame);
+        const offset = try req(v, "offset");
         if (self.mode == .raw) {
             self.pane_size = .{ .cols = meta.cols, .rows = meta.rows };
             if (!std.meta.eql(self.size, self.pane_size)) return self.fallback();
@@ -447,7 +573,8 @@ pub const PaneStream = struct {
         const want = if (self.format == .ghostty) @min(self.history, meta.top -| meta.oldest) else 0;
         self.history_floor = meta.top - want;
         self.history_epoch = fresh.rows().epoch;
-        self.alt_snapshot = self.format == .ghostty and self.history > 0 and fresh.screen() == .alternate;
+        self.alt_snapshot = self.format == .ghostty and self.history > 0 and
+            fresh.screen() == .alternate;
         self.history_wanted = want > 0 or self.alt_snapshot;
         self.backfill = .pending;
         self.changed();
@@ -473,29 +600,29 @@ pub const PaneStream = struct {
         }
     }
     fn onPty(self: *PaneStream, payload: []const u8) !void {
-        if (payload.len < 8) return error.BadFrame;
+        if (payload.len < wire.pty_header) return error.BadFrame;
         if (self.phase != .live or self.discarding) return;
         const at = std.mem.readInt(u64, payload[0..8], .big);
         // A gap or overlap means this emulator no longer matches the pane.
         if (at != self.offset) return self.requestResync(.gap);
         if (self.mode == .raw) {
             const out = self.passthrough orelse return error.NoPassthrough;
-            try out.feed(out.ctx, payload[8..], self.clipboard);
-        } else try self.vt.?.feed(payload[8..]);
-        self.offset += payload.len - 8;
+            try out.feed(out.ctx, payload[wire.pty_header..], self.clipboard);
+        } else try self.vt.?.feed(payload[wire.pty_header..]);
+        self.offset += payload.len - wire.pty_header;
         self.changed();
     }
     fn onScrollback(self: *PaneStream, payload: []const u8) !void {
-        if (payload.len < 21) return error.BadFrame;
+        if (payload.len < wire.scrollback_header) return error.BadFrame;
         const snap = std.mem.readInt(u32, payload[0..4], .big);
         // Backfill of an abandoned snapshot ends without LAST.
         if (snap != self.snap or self.backfill != .pending) return;
         if (self.phase != .live and self.phase != .snapshot) return;
-        const flags = payload[20];
-        const bytes = payload[21..];
+        const flags = payload[wire.scrollback_flags];
+        const bytes = payload[wire.scrollback_header..];
         if (self.mode == .raw) {
             if (bytes.len != 0) return error.BadFrame;
-            if (flags & 1 != 0) self.backfill = .done;
+            if (flags & wire.last != 0) self.backfill = .done;
             return;
         }
         const vt = self.vt orelse return;
@@ -512,11 +639,12 @@ pub const PaneStream = struct {
             };
             self.changed();
         }
-        if (flags & 1 != 0) {
-            if (flags & 2 != 0 or vt.historyPending()) vt.abandonHistory();
+        if (flags & wire.last != 0) {
+            const aborted = flags & wire.aborted != 0;
+            if (aborted or vt.historyPending()) vt.abandonHistory();
             // A LAST that ends an alternate-screen snapshot's backfill
             // brought no primary rows, so those are still lost.
-            self.backfill = if (flags & 2 != 0 or self.alt_snapshot) .aborted else .done;
+            self.backfill = if (aborted or self.alt_snapshot) .aborted else .done;
             self.changed();
         }
     }
@@ -529,7 +657,7 @@ pub const PaneStream = struct {
             self.pane_size = size;
             return;
         }
-        const at = try uint(field(v, "offset") orelse return error.BadFrame);
+        const at = try req(v, "offset");
         if (at != self.offset) return self.requestResync(.resize_offset);
         if (self.mode == .raw) {
             self.pane_size = size;
@@ -545,7 +673,8 @@ pub const PaneStream = struct {
         defer parsed.deinit();
         if (self.phase == .attaching) return error.BadFrame;
         self.writer = boolean(parsed.value, "input") orelse self.writer;
-        if (string(parsed.value, "raw_clipboard")) |policy| self.clipboard = self.writer and !std.mem.eql(u8, policy, "off");
+        if (string(parsed.value, "raw_clipboard")) |policy| self.clipboard = self.writer and
+            !std.mem.eql(u8, policy, "off");
         if (!self.writer) self.clipboard = false;
         // The number of the snapshot that follows. A resumed stream's numbering
         // starts over on the server, so it can be at or below ours.
@@ -590,9 +719,13 @@ fn uint(v: Value) !u64 {
     if (v != .integer or v.integer < 0) return error.BadFrame;
     return @intCast(v.integer);
 }
+/// The unsigned integer `key` of `v`, which the frame must have.
+fn req(v: Value, key: []const u8) !u64 {
+    return uint(field(v, key) orelse return error.BadFrame);
+}
 fn parseSize(v: Value) !Size {
-    const cols = std.math.cast(u16, try uint(field(v, "cols") orelse return error.BadFrame)) orelse return error.BadFrame;
-    const rows = std.math.cast(u16, try uint(field(v, "rows") orelse return error.BadFrame)) orelse return error.BadFrame;
+    const cols = std.math.cast(u16, try req(v, "cols")) orelse return error.BadFrame;
+    const rows = std.math.cast(u16, try req(v, "rows")) orelse return error.BadFrame;
     if (cols == 0 or rows == 0) return error.BadFrame;
     return .{ .cols = cols, .rows = rows };
 }

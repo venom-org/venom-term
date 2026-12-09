@@ -29,6 +29,9 @@ pub fn main(init: std.process.Init) !void {
         try surface.present(init.io, init.environ_map, &out.writer);
     }
     if (out.written().len != first_bytes) return error.IdleOutput;
-    std.debug.print("panes={d} size={d}x{d} first_bytes={d} first_ns={d} unchanged_100_bytes=0 idle_ready\n", .{ count, width, height, first_bytes, elapsed });
+    std.debug.print(
+        "panes={d} size={d}x{d} first_bytes={d} first_ns={d} unchanged_100_bytes=0 idle_ready\n",
+        .{ count, width, height, first_bytes, elapsed },
+    );
     try std.Io.sleep(init.io, .fromSeconds(5), .awake);
 }

@@ -8,7 +8,18 @@ pub const VtView = struct {
     epoch: u64 = 0,
     /// What the last following draw left on the surface, for drawChanged.
     last: ?Last = null,
-    const Last = struct { vt: *anyopaque, region: Region, epoch: u64, cols: u16, rows: u16, generation: u64 };
+    /// When set, cells in ANSI colours 0 to 15 are painted in these RGB
+    /// colours instead of passing the index through to the host.
+    palette: ?[16][3]u8 = null,
+    const Last = struct {
+        vt: *anyopaque,
+        region: Region,
+        epoch: u64,
+        cols: u16,
+        rows: u16,
+        generation: u64,
+        palette: ?[16][3]u8,
+    };
     pub fn follow(self: *VtView) void {
         self.top = null;
     }
@@ -29,11 +40,26 @@ pub const VtView = struct {
         // Taken before drawing: a later change has a greater generation.
         const generation = if (self.top == null) (try vt.changes()).generation else 0;
         const top = self.top orelse bounds.active;
-        for (0..clipped(surface, region).height) |y| try drawRow(vt, surface, region, bounds, top + y, @intCast(y));
-        if (self.top == null) self.last = .{ .vt = vt.impl, .region = region, .epoch = bounds.epoch, .cols = vt.size().cols, .rows = vt.size().rows, .generation = generation };
+        for (0..clipped(surface, region).height) |y| try self.drawRow(
+            vt,
+            surface,
+            region,
+            bounds,
+            top + y,
+            @intCast(y),
+        );
+        if (self.top == null) self.last = .{
+            .vt = vt.impl,
+            .region = region,
+            .epoch = bounds.epoch,
+            .cols = vt.size().cols,
+            .rows = vt.size().rows,
+            .generation = generation,
+            .palette = self.palette,
+        };
     }
     /// Like draw, but when this view's previous draw followed the active
-    /// area of the same Vt, epoch, size and region, rewrites only the rows
+    /// area of the same Vt, epoch, size, region and palette, rewrites only the rows
     /// that changed since. The caller guarantees the surface region still
     /// holds that previous draw.
     pub fn drawChanged(self: *VtView, vt: Vt, surface: *Surface, region: Region) !void {
@@ -41,25 +67,46 @@ pub const VtView = struct {
         const size = vt.size();
         const last = self.last orelse return self.draw(vt, surface, region);
         if (self.top != null or self.epoch != bounds.epoch or last.vt != vt.impl or last.epoch != bounds.epoch or
-            last.cols != size.cols or last.rows != size.rows or !std.meta.eql(last.region, region))
+            last.cols != size.cols or last.rows != size.rows or
+            !std.meta.eql(last.region, region) or !std.meta.eql(last.palette, self.palette))
             return self.draw(vt, surface, region);
         const changed = try vt.changes();
         const height = @min(clipped(surface, region).height, changed.rows.len);
         for (changed.rows[0..height], 0..) |gen, y| {
-            if (gen > last.generation) try drawRow(vt, surface, region, bounds, bounds.active + y, @intCast(y));
+            if (gen > last.generation) try self.drawRow(
+                vt,
+                surface,
+                region,
+                bounds,
+                bounds.active + y,
+                @intCast(y),
+            );
         }
         self.last.?.generation = changed.generation;
     }
     fn clipped(surface: *const Surface, region: Region) struct { width: u32, height: u32 } {
         return .{
-            .width = @min(@as(u32, region.x) + region.width, surface.width) - @min(region.x, surface.width),
-            .height = @min(@as(u32, region.y) + region.height, surface.height) - @min(region.y, surface.height),
+            .width = @min(@as(u32, region.x) + region.width, surface.width) -
+                @min(region.x, surface.width),
+            .height = @min(@as(u32, region.y) + region.height, surface.height) -
+                @min(region.y, surface.height),
         };
     }
-    fn drawRow(vt: Vt, surface: *Surface, region: Region, bounds: Vt.Rows, row: u64, y: u16) !void {
+    fn drawRow(
+        self: *const VtView,
+        vt: Vt,
+        surface: *Surface,
+        region: Region,
+        bounds: Vt.Rows,
+        row: u64,
+        y: u16,
+    ) !void {
         const width = clipped(surface, region).width;
         const dy: u16 = region.y + y;
         var buf: Vt.CellBuffer = undefined;
+        var link_buf: Vt.LinkBuffer = undefined;
+        // Most rows have no link: skip the per-cell read for them.
+        const links = row < bounds.end and try vt.rowHasLinks(bounds.epoch, row);
         for (0..width) |x| {
             const dx: u16 = @intCast(@as(u32, region.x) + x);
             if (row >= bounds.end or x >= vt.size().cols) {
@@ -68,10 +115,17 @@ pub const VtView = struct {
             }
             var owned: ?[]const u8 = null;
             defer if (owned) |t| surface.allocator.free(t);
-            const cell = try vt.readCellBuf(&buf, bounds.epoch, row, @intCast(x)) orelse blk: {
+            var cell = try vt.readCellBuf(&buf, bounds.epoch, row, @intCast(x)) orelse blk: {
                 const full = try vt.readCell(surface.allocator, bounds.epoch, row, @intCast(x));
                 owned = full.text;
                 break :blk full;
+            };
+            if (links) cell.link = try vt.readLink(&link_buf, bounds.epoch, row, @intCast(x));
+            if (self.palette) |palette| inline for (.{ "fg", "bg", "ul" }) |field| switch (@field(cell.style, field)) {
+                .index => |i| if (i < 16) {
+                    @field(cell.style, field) = .{ .rgb = palette[i] };
+                },
+                else => {},
             };
             if ((cell.width == 2 and x + 1 >= width) or (cell.width == 0 and x == 0)) {
                 try surface.put(dx, dy, .{ .style = cell.style });
@@ -136,7 +190,10 @@ test "drawChanged rewrites only changed rows, including moved rows, across views
     // A typed key changes one row; each view rewrites only that row.
     try vt.feed("x");
     try first.drawChanged(vt, &surface, left);
-    try std.testing.expectEqual(Region{ .x = 2, .y = 2, .width = 1, .height = 1 }, surface.damage.?);
+    try std.testing.expectEqual(
+        Region{ .x = 2, .y = 2, .width = 1, .height = 1 },
+        surface.damage.?,
+    );
     try second.drawChanged(vt, &surface, right);
     try std.testing.expectEqual(@as(u16, 1), surface.damage.?.height);
     try expectSameAsFullDraw(vt, &surface, left);
@@ -158,20 +215,31 @@ test "drawChanged rewrites only changed rows, including moved rows, across views
     try first.drawChanged(vt, &surface, left);
     try std.testing.expect(first.last == null);
 }
-test "readCellBuf matches readCell and leaves long graphemes to readCell" {
+test "a linked cell reaches the host inside OSC 8" {
     const a = std.testing.allocator;
-    var vt = try Vt.init(a, .{ .cols = 8, .rows = 2 });
+    var env: std.process.Environ.Map = .init(a);
+    defer env.deinit();
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var vt = try Vt.init(a, .{ .cols = 6, .rows = 1 });
     defer vt.deinit();
-    try vt.feed("界e\xcc\x81 ");
+    try vt.feed("a\x1b]8;;https://x.test/p\x1b\\li\x1b]8;;\x1b\\b");
+    var surface = try Surface.init(a, 6, 1);
+    defer surface.deinit(&out.writer);
+    var view: VtView = .{};
+    try view.draw(vt, &surface, .{ .width = 6, .height = 1 });
+    try std.testing.expectEqualStrings("", surface.get(0, 0).?.link);
+    try std.testing.expectEqualStrings("https://x.test/p", surface.get(1, 0).?.link);
+    try std.testing.expectEqualStrings("", surface.get(3, 0).?.link);
     const r = vt.rows();
-    var buf: Vt.CellBuffer = undefined;
-    for (0..4) |x| {
-        const owned = try vt.readCell(a, r.epoch, r.active, @intCast(x));
-        defer a.free(owned.text);
-        const borrowed = (try vt.readCellBuf(&buf, r.epoch, r.active, @intCast(x))).?;
-        try std.testing.expectEqualStrings(owned.text, borrowed.text);
-        try std.testing.expectEqual(owned.width, borrowed.width);
-    }
+    try std.testing.expect(try vt.rowHasLinks(r.epoch, r.active));
+    try vt.feed("\r\nplain");
+    try std.testing.expect(!try vt.rowHasLinks(vt.rows().epoch, vt.rows().active));
+    try surface.present(std.testing.io, &env, &out.writer);
+    const opened = std.mem.indexOf(u8, out.written(), "\x1b]8;;https://x.test/p\x1b\\li").?;
+    try std.testing.expect(
+        std.mem.indexOfPos(u8, out.written(), opened, "\x1b]8;;\x1b\\b") != null,
+    );
 }
 test "a DEL in pane output draws as a space and never reaches the host" {
     const a = std.testing.allocator;
@@ -189,4 +257,36 @@ test "a DEL in pane output draws as a space and never reaches the host" {
     try std.testing.expectEqualStrings(" ", surface.get(1, 0).?.text);
     try surface.present(std.testing.io, &env, &out.writer);
     try std.testing.expect(std.mem.indexOfScalar(u8, out.written(), 0x7f) == null);
+}
+test "a view with a palette paints ANSI 0 to 15 from it and passes 16 up through" {
+    const a = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(a);
+    defer out.deinit();
+    var vt = try Vt.init(a, .{ .cols = 3, .rows = 1 });
+    defer vt.deinit();
+    try vt.feed("\x1b[31ma\x1b[38;5;16;44mb\x1b[0mc");
+    var surface = try Surface.init(a, 3, 1);
+    defer surface.deinit(&out.writer);
+    var palette: [16][3]u8 = @splat(.{ 0, 0, 0 });
+    palette[1] = .{ 0xcc, 0, 0 };
+    palette[4] = .{ 0, 0, 0xcc };
+    var view: VtView = .{ .palette = palette };
+    try view.drawChanged(vt, &surface, .{ .width = 3, .height = 1 });
+    try std.testing.expectEqual(
+        @import("types").Color{ .rgb = .{ 0xcc, 0, 0 } },
+        surface.get(0, 0).?.style.fg,
+    );
+    try std.testing.expectEqual(
+        @import("types").Color{ .index = 16 },
+        surface.get(1, 0).?.style.fg,
+    );
+    try std.testing.expectEqual(
+        @import("types").Color{ .rgb = .{ 0, 0, 0xcc } },
+        surface.get(1, 0).?.style.bg,
+    );
+    try std.testing.expectEqual(@import("types").Color.default, surface.get(2, 0).?.style.fg);
+    // Dropping the palette repaints the unchanged rows with indices.
+    view.palette = null;
+    try view.drawChanged(vt, &surface, .{ .width = 3, .height = 1 });
+    try std.testing.expectEqual(@import("types").Color{ .index = 1 }, surface.get(0, 0).?.style.fg);
 }

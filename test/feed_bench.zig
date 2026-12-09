@@ -40,5 +40,8 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     const ns = start.durationTo(std.Io.Timestamp.now(init.io, .awake)).toNanoseconds();
-    std.debug.print("cols={d} bytes={d} metadata={s} pattern={s} feed_ns={d}\n", .{ cols, count * repeats, metadata, pattern, ns });
+    std.debug.print(
+        "cols={d} bytes={d} metadata={s} pattern={s} feed_ns={d}\n",
+        .{ cols, count * repeats, metadata, pattern, ns },
+    );
 }

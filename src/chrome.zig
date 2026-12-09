@@ -1,5 +1,5 @@
 //! Presentation-client logic shared by every venomx client
-//! (`venomx attach`, venom-desk): pane tags and `when` matching, key tables
+//! (`venomx attach` and others): pane tags and `when` matching, key tables
 //! with the leader/lock state machine, the status-line layout, and the
 //! environment of `exec` binding children. Pure and headless: no daemon
 //! calls, no TTY, no renderer. Importable as the module `chrome` (also in

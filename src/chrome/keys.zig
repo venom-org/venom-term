@@ -1,15 +1,15 @@
-//! Key tables, client and daemon side: chord syntax, layered
-//! tables with precedence by layer, conflicts and shadows, `when` scoping,
-//! placeholders, labels and groups, `keys.prefixes`, the JSON form
-//! `keys.list` reports, and the per-client leader/lock/timeout state machine
-//! (including sticky groups). No terminal I/O: chords are plain
-//! values so every client and the daemon resolve the same way.
+//! Key binds, client and server side: chord syntax with the `mod` and
+//! `leader` variables, binds in named maps, one resolver (`Keymap`) with its
+//! problems list, placeholders, the JSON form `keys.list` reports, and the
+//! per-screen router. No terminal I/O and no config format: the module takes
+//! typed values, so every client and the server resolve the same way.
 //!
-//! The client intercepts only the leader (and, in lock mode, the unlock
-//! key). Everything bound lives in tables under the leader. Layers, highest
-//! first: user config, the defaults file, registered product tables,
-//! built-in. Each product supplies its own local commands and built-in
-//! table through `Tables(Local, hooks)`.
+//! A bind is a key sequence in a map with a target. `root` is always on.
+//! Other maps are entered by a bind: `stay` until `esc`, `once` for the next
+//! bind (the leader's way), or `pass`, where every key but the map's own
+//! binds goes to the pane (lock). A key is looked up in the active map, then
+//! in `root` (not from a `pass` map), and otherwise goes to the pane. For one
+//! key in one map, config beats registered beats built-in, in every map.
 const std = @import("std");
 const tags = @import("tags.zig");
 const NamedKey = @import("types").Input.NamedKey;
@@ -78,10 +78,44 @@ fn keyName(cp: u21) ?[]const u8 {
     return null;
 }
 
+/// The variables of key text. `mod` stands for a set of modifiers inside a
+/// chord (`mod+h`, `mod+shift+1`); `leader` is a whole key. Text that uses an
+/// unset variable is not a key.
+pub const Vars = struct {
+    mod: ?Mods = null,
+    leader: ?Chord = null,
+};
+
+/// One modifier name, or null.
+fn modFlag(mods: *Mods, name: []const u8) ?*bool {
+    if (eq(u8, name, "ctrl") or eq(u8, name, "control")) return &mods.ctrl;
+    if (eq(u8, name, "alt")) return &mods.alt;
+    if (eq(u8, name, "shift")) return &mods.shift;
+    if (eq(u8, name, "super")) return &mods.super;
+    return null;
+}
+/// A modifier set for `mod`: names joined with `+` (`alt`, `ctrl+alt`).
+pub fn parseMods(text: []const u8) ?Mods {
+    var mods: Mods = .{};
+    var it = std.mem.splitScalar(u8, text, '+');
+    while (it.next()) |m| {
+        const flag = modFlag(&mods, m) orelse return null;
+        if (flag.*) return null;
+        flag.* = true;
+    }
+    return if (std.meta.eql(mods, Mods{})) null else mods;
+}
+
 /// Kitty-protocol names joined with `+`: `ctrl+space`, `alt+shift+left`,
 /// `%`, `O`, `ctrl++`. Null when the text is not one key.
 pub fn parseChord(text: []const u8) ?Chord {
+    return parseChordIn(text, .{});
+}
+/// `parseChord` with the variables: `mod+h`, `leader`. A modifier given twice,
+/// by name and through `mod`, is not a key.
+pub fn parseChordIn(text: []const u8, vars: Vars) ?Chord {
     if (text.len == 0) return null;
+    if (eq(u8, text, "leader")) return vars.leader;
     var mods: Mods = .{};
     var key: []const u8 = text;
     if (!eq(u8, text, "+")) {
@@ -91,7 +125,19 @@ pub fn parseChord(text: []const u8) ?Chord {
             if (at == 0) return null;
             var it = std.mem.splitScalar(u8, text[0..at], '+');
             while (it.next()) |m| {
-                const flag: *bool = if (eq(u8, m, "ctrl") or eq(u8, m, "control")) &mods.ctrl else if (eq(u8, m, "alt")) &mods.alt else if (eq(u8, m, "shift")) &mods.shift else if (eq(u8, m, "super")) &mods.super else return null;
+                if (eq(u8, m, "mod")) {
+                    const v = vars.mod orelse return null;
+                    if ((v.ctrl and mods.ctrl) or (v.alt and mods.alt) or
+                        (v.shift and mods.shift) or (v.super and mods.super)) return null;
+                    mods = .{
+                        .ctrl = mods.ctrl or v.ctrl,
+                        .alt = mods.alt or v.alt,
+                        .shift = mods.shift or v.shift,
+                        .super = mods.super or v.super,
+                    };
+                    continue;
+                }
+                const flag = modFlag(&mods, m) orelse return null;
                 if (flag.*) return null;
                 flag.* = true;
             }
@@ -112,7 +158,9 @@ pub fn parseChord(text: []const u8) ?Chord {
 fn normalize(c: Chord) Chord {
     var out = c;
     // Shift of a letter is the capital letter; Ctrl letters are lowercase.
-    if (out.cp < 0x80 and std.ascii.isLower(@intCast(out.cp)) and out.mods.shift and !out.mods.ctrl) {
+    if (out.cp < 0x80 and std.ascii.isLower(@intCast(out.cp)) and out.mods.shift and
+        !out.mods.ctrl)
+    {
         out.cp = std.ascii.toUpper(@intCast(out.cp));
         out.mods.shift = false;
     }
@@ -126,7 +174,10 @@ fn normalize(c: Chord) Chord {
 /// arrives here as `ctrl+@`, and ESC ^A as Ctrl and Alt with `a`. Only ESC 0x08
 /// comes as the byte, for the pane's sake: that is Alt+Backspace.
 pub fn fromKey(cp: u21, mods: Mods, shifted: ?u21, text: ?[]const u8) Chord {
-    var out: Chord = .{ .cp = if (cp == 0x08 and !mods.ctrl) backspace_key.cp else cp, .mods = mods };
+    var out: Chord = .{
+        .cp = if (cp == 0x08 and !mods.ctrl) backspace_key.cp else cp,
+        .mods = mods,
+    };
     if (mods.shift) {
         if (shifted) |s| {
             out.cp = s;
@@ -162,10 +213,10 @@ pub fn chordText(a: std.mem.Allocator, c: Chord) ![]u8 {
     return out.toOwnedSlice();
 }
 
-/// A binding's key sequence plus its table's sub-prefix.
+/// A bind's keys: 1 to `max_sequence` chords.
 pub const max_sequence = 4;
 pub const Sequence = struct {
-    keys: [max_sequence + 1]Chord = undefined,
+    keys: [max_sequence]Chord = undefined,
     len: u8 = 0,
     pub fn slice(self: *const Sequence) []const Chord {
         return self.keys[0..self.len];
@@ -203,11 +254,15 @@ pub const Sequence = struct {
 };
 /// Keys separated by spaces, 1–4 of them.
 pub fn parseSequence(text: []const u8) ?Sequence {
+    return parseSequenceIn(text, .{});
+}
+/// `parseSequence` with the variables: `mod+w n`, `leader w`.
+pub fn parseSequenceIn(text: []const u8, vars: Vars) ?Sequence {
     var out: Sequence = .{};
     var it = std.mem.tokenizeScalar(u8, text, ' ');
     while (it.next()) |part| {
         if (out.len >= max_sequence) return null;
-        _ = out.push(parseChord(part) orelse return null);
+        _ = out.push(parseChordIn(part, vars) orelse return null);
     }
     return if (out.len == 0) null else out;
 }
@@ -246,19 +301,48 @@ pub fn legacyByte(c: Chord) ?u8 {
 
 // ------------------------------------------------------------ placeholders
 
-/// `{pane}`, `{window}`, `{session}` of the focused pane and the client's
-/// `{popup_ticket}`. Substituted as whole argv elements (and whole
-/// JSON string values of verb args) only.
-pub const placeholders = [_][]const u8{ "{pane}", "{window}", "{session}", "{popup_ticket}" };
-pub const Placeholder = enum(u2) { pane, window, session, popup_ticket };
+/// `{pane}`, `{workspace}`, `{session}` of the focused pane and `{ticket}`, a
+/// ticket the screen mints for this keypress. Substituted as whole argv
+/// elements (and whole JSON string values of verb args) only.
+pub const placeholders = [_][]const u8{ "{pane}", "{workspace}", "{session}", "{ticket}" };
+pub const Placeholder = enum(u2) { pane, workspace, session, ticket };
 pub fn placeholder(text: []const u8) ?usize {
     for (placeholders, 0..) |p, i| if (eq(u8, text, p)) return i;
     return null;
 }
-/// A placeholder spliced into a longer string is refused, never expanded.
+/// `{ticket}`: minted per use.
+pub fn isTicket(i: usize) bool {
+    return i == @backingInt(Placeholder.ticket);
+}
+
+/// `{pane?}`, `{workspace?}`, `{session?}`: optional placeholders. A client
+/// with no value for one runs the bind without it: an argv element that is
+/// the placeholder, or `--flag={x?}`, is dropped, and so is a verb args
+/// member whose value is one.
+pub const optional_placeholders = [_][]const u8{ "{pane?}", "{workspace?}", "{session?}" };
+pub const Optional = struct {
+    /// Index into `placeholders`.
+    which: usize,
+    /// `--flag=` before it, else empty.
+    flag: []const u8,
+};
+/// `text` as an optional placeholder: exactly `{x?}` or `--flag={x?}`.
+pub fn optional(text: []const u8) ?Optional {
+    for (optional_placeholders, 0..) |p, i| if (std.mem.endsWith(u8, text, p)) {
+        const flag = text[0 .. text.len - p.len];
+        if (flag.len == 0) return .{ .which = i, .flag = flag };
+        const name = flag[0 .. flag.len - 1];
+        if (name.len > 2 and std.mem.startsWith(u8, name, "--") and flag[flag.len - 1] == '=' and
+            std.mem.indexOfAny(u8, name, "={}") == null) return .{ .which = i, .flag = flag };
+    };
+    return null;
+}
+
+/// A placeholder spliced into a longer string is refused, never expanded;
+/// `--flag={x?}` is the one optional form that is not a splice.
 pub fn spliced(text: []const u8) bool {
-    if (placeholder(text) != null) return false;
-    for (placeholders) |p| if (std.mem.indexOf(u8, text, p) != null) return true;
+    if (placeholder(text) != null or optional(text) != null) return false;
+    for (placeholders ++ optional_placeholders) |p| if (std.mem.indexOf(u8, text, p) != null) return true;
     return false;
 }
 /// Any string in a JSON value is `spliced`.
@@ -276,67 +360,139 @@ pub fn splicedValue(v: Value) bool {
         else => false,
     };
 }
+/// Any string in a JSON value is `{ticket}`.
+fn ticketValue(v: Value) bool {
+    return switch (v) {
+        .string => |s| if (placeholder(s)) |i| isTicket(i) else false,
+        .array => |arr| for (arr.items) |x| {
+            if (ticketValue(x)) break true;
+        } else false,
+        .object => |o| blk: {
+            var it = o.iterator();
+            while (it.next()) |e| if (ticketValue(e.value_ptr.*)) break :blk true;
+            break :blk false;
+        },
+        else => false,
+    };
+}
 
 /// Placeholder values known to a client; a missing value is substituted as
 /// the empty string. Clients that report missing values instead classify
 /// elements with `placeholder` themselves.
 pub const Placeholders = struct {
     pane: []const u8 = "",
-    window: []const u8 = "",
+    workspace: []const u8 = "",
     session: []const u8 = "",
-    popup_ticket: []const u8 = "",
+    ticket: []const u8 = "",
 
     pub fn lookup(self: Placeholders, s: []const u8) ?[]const u8 {
         const i = placeholder(s) orelse return null;
         return switch (@as(Placeholder, @fromBackingInt(@intCast(i)))) {
             .pane => self.pane,
-            .window => self.window,
+            .workspace => self.workspace,
             .session => self.session,
-            .popup_ticket => self.popup_ticket,
+            .ticket => self.ticket,
         };
     }
     /// Substitute whole argv elements only; `x{pane}` stays literal.
-    pub fn argv(self: Placeholders, a: std.mem.Allocator, in: []const []const u8) ![]const []const u8 {
+    pub fn argv(
+        self: Placeholders,
+        a: std.mem.Allocator,
+        in: []const []const u8,
+    ) ![]const []const u8 {
         const out = try a.alloc([]const u8, in.len);
         for (in, out) |x, *o| o.* = self.lookup(x) orelse x;
         return out;
     }
-    /// Substitute whole JSON string values of verb args (JSON object text),
+    /// A copy of verb args with whole JSON string values substituted,
     /// recursively. Allocates in `a` (an arena).
-    pub fn args(self: Placeholders, a: std.mem.Allocator, text: []const u8) !Value {
-        var v = try std.json.parseFromSliceLeaky(Value, a, text, .{ .allocate = .alloc_always });
-        self.walk(&v);
-        return v;
-    }
-    fn walk(self: Placeholders, v: *Value) void {
-        switch (v.*) {
-            .string => |s| if (self.lookup(s)) |r| {
-                v.* = .{ .string = r };
-            },
-            .array => |*l| for (l.items) |*x| self.walk(x),
-            .object => |*o| {
-                var it = o.iterator();
-                while (it.next()) |e| self.walk(e.value_ptr);
-            },
-            else => {},
-        }
+    pub fn args(self: Placeholders, a: std.mem.Allocator, v: Value) !Value {
+        return copyValue(a, v, self);
     }
     pub fn needsTicket(argv_in: []const []const u8) bool {
-        for (argv_in) |x| if (eq(u8, x, placeholders[3])) return true;
+        for (argv_in) |x| if (placeholder(x)) |i| if (isTicket(i)) return true;
         return false;
     }
 };
 
-// ----------------------------------------------------------------- tables
+/// A deep copy of `v` in `a`, with placeholders substituted when `with` is set.
+fn copyValue(a: std.mem.Allocator, v: Value, with: ?Placeholders) !Value {
+    return switch (v) {
+        .string => |s| .{
+            .string = if (with) |p| (p.lookup(s) orelse try a.dupe(u8, s)) else try a.dupe(u8, s),
+        },
+        .number_string => |s| .{ .number_string = try a.dupe(u8, s) },
+        .array => |l| blk: {
+            var out: std.json.Array = .init(a);
+            for (l.items) |x| try out.append(try copyValue(a, x, with));
+            break :blk .{ .array = out };
+        },
+        .object => |o| blk: {
+            var out: std.json.ObjectMap = .empty;
+            var it = o.iterator();
+            while (it.next()) |e| try out.put(
+                a,
+                try a.dupe(u8, e.key_ptr.*),
+                try copyValue(a, e.value_ptr.*, with),
+            );
+            break :blk .{ .object = out };
+        },
+        else => v,
+    };
+}
+fn valueEql(x: Value, y: Value) bool {
+    if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
+    return switch (x) {
+        .null => true,
+        .bool => |b| b == y.bool,
+        .integer => |n| n == y.integer,
+        .float => |f| f == y.float,
+        .number_string => |s| eq(u8, s, y.number_string),
+        .string => |s| eq(u8, s, y.string),
+        .array => |l| l.items.len == y.array.items.len and for (l.items, y.array.items) |p, q| {
+            if (!valueEql(p, q)) break false;
+        } else true,
+        .object => |o| blk: {
+            if (o.count() != y.object.count()) break :blk false;
+            var it = o.iterator();
+            while (it.next()) |e| {
+                const other = y.object.get(e.key_ptr.*) orelse break :blk false;
+                if (!valueEql(e.value_ptr.*, other)) break :blk false;
+            }
+            break :blk true;
+        },
+    };
+}
 
-/// Precedence, lowest first.
-pub const Layer = enum { builtin, product, defaults, user };
-pub const max_bindings = 64;
+// ------------------------------------------------------------------- binds
 
-/// Valid table names: a principal namespace (`[a-z][a-z0-9-]{0,31}`).
+/// The map that is always on.
+pub const root = "root";
+/// The map a leader opens.
+pub const main = "main";
+
+/// Where a bind came from, lowest precedence first.
+pub const Source = enum { builtin, registered, config };
+
+/// How a map is entered. `stay`: until `esc` or a bind that leaves it;
+/// unbound keys fall through to `root`. `once`: for the next bind, then back
+/// to the map before it; an unbound key ends it and is swallowed. `pass`:
+/// only the map's own binds are taken; every other key goes to the pane,
+/// `esc` too (lock).
+pub const How = enum { stay, once, pass };
+
+/// Map names: `[a-z][a-z0-9-]{0,31}`.
 pub fn validName(name: []const u8) bool {
     if (name.len == 0 or name.len > 32 or !std.ascii.isLower(name[0])) return false;
     for (name[1..]) |ch| if (!std.ascii.isLower(ch) and !std.ascii.isDigit(ch) and ch != '-') return false;
+    return true;
+}
+/// Action names: a client action (`focus-left`) or, with a dot, a verb
+/// (`pane.open`). 1–64 bytes of `[a-z0-9._-]`.
+pub fn validAction(name: []const u8) bool {
+    if (name.len == 0 or name.len > 64) return false;
+    for (name) |ch| if (!std.ascii.isLower(ch) and !std.ascii.isDigit(ch) and ch != '.' and
+        ch != '-' and ch != '_') return false;
     return true;
 }
 
@@ -345,209 +501,305 @@ pub fn ParseResult(comptime T: type) type {
     return union(enum) { ok: T, failed: Failure };
 }
 
-/// What a binding may be. A ZON or JSON binding record.
-pub const BindingConfig = struct {
-    key: []const u8 = "",
-    local: ?[]const u8 = null,
-    verb: ?[]const u8 = null,
-    /// The verb schema's wire format and ZON have no open map type, so params of a
-    /// `.verb` target are a JSON object written as a string.
-    args: ?[]const u8 = null,
-    exec: ?[]const []const u8 = null,
-    /// What the popup shows; without one, the local action, verb or `argv[0]`.
-    label: ?[]const u8 = null,
-};
-/// `.groups` entry: names an inner prefix of a table. `key` is relative
-/// to the table's prefix, and the group's keys come from the bindings under
-/// it.
-pub const GroupConfig = struct {
-    key: []const u8 = "",
-    label: []const u8 = "",
-    /// Stay in the group after a binding runs, until `esc`.
-    sticky: bool = false,
-};
-/// `keys.tables` entry. `when` is a list of `{ .key, .value }` pairs (no map
-/// type in format 1, as for `status.priority`).
-pub const TableConfig = struct {
-    name: []const u8 = "",
-    prefix: ?[]const u8 = null,
-    /// Names the sub-prefix in the popup; without one, the table's name.
-    label: ?[]const u8 = null,
-    when: []const Tag = &.{},
-    groups: []const GroupConfig = &.{},
-    bind: []const BindingConfig = &.{},
-};
 /// Labels: 1–40 bytes of UTF-8 with no control characters.
 pub const max_label = 40;
 pub fn validLabel(text: []const u8) bool {
     return tags.validText(text, 1, max_label);
 }
-/// A parsed `.groups` entry.
-pub const Group = struct {
-    /// The key text as written, relative to the table's prefix.
-    key: []const u8,
-    seq: Sequence,
-    label: []const u8,
-    sticky: bool = false,
+
+/// What a bind does.
+pub const Target = union(enum) {
+    /// A client action, or a verb when the name has a dot, with its params.
+    do: Do,
+    /// An argv the client runs with no shell and no server token.
+    exec: []const []const u8,
+    /// Enter a map; `root` leaves every map.
+    map: Enter,
+    /// The key goes to the pane.
+    send,
+    /// A config bind of `false`: hides every lower bind of its keys.
+    unbind,
+
+    pub const Do = struct {
+        name: []const u8,
+        /// A JSON object, or null for no params.
+        args: ?Value = null,
+        pub fn isVerb(self: Do) bool {
+            return std.mem.indexOfScalar(u8, self.name, '.') != null;
+        }
+    };
+    pub const Enter = struct { name: []const u8, how: How = .stay };
+
+    pub fn eql(x: Target, y: Target) bool {
+        if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
+        return switch (x) {
+            .do => |d| eq(u8, d.name, y.do.name) and (d.args == null) == (y.do.args == null) and
+                (d.args == null or valueEql(d.args.?, y.do.args.?)),
+            .exec => |argv| argv.len == y.exec.len and for (argv, y.exec) |p, q| {
+                if (!eq(u8, p, q)) break false;
+            } else true,
+            .map => |m| eq(u8, m.name, y.map.name) and m.how == y.map.how,
+            .send, .unbind => true,
+        };
+    }
+    /// What stands in for a missing label.
+    pub fn name(self: Target) []const u8 {
+        return switch (self) {
+            .do => |d| d.name,
+            .exec => |argv| argv[0],
+            .map => |m| m.name,
+            .send => "send",
+            .unbind => "unbind",
+        };
+    }
+    /// Whether running it needs a `{ticket}`.
+    pub fn needsTicket(self: Target) bool {
+        return switch (self) {
+            .do => |d| if (d.args) |v| ticketValue(v) else false,
+            .exec => |argv| Placeholders.needsTicket(argv),
+            else => false,
+        };
+    }
 };
-/// A built-in group, checked at compile time.
-pub fn group(comptime key: []const u8, comptime label: []const u8, comptime sticky: bool) Group {
-    if (label.len == 0 or label.len > max_label) @compileError("bad built-in group label: " ++ label);
-    return .{ .key = key, .seq = parseSequence(key) orelse @compileError("bad built-in group key: " ++ key), .label = label, .sticky = sticky };
+
+/// `do` text: `send`, `map <name>` with `once` or `pass` after it for those
+/// ways in, or an action name. Null when it is none of them. Borrows `text`.
+pub fn parseAction(text: []const u8) ?Target {
+    if (eq(u8, text, "send")) return .send;
+    if (std.mem.startsWith(u8, text, "map ")) {
+        var it = std.mem.tokenizeScalar(u8, text[4..], ' ');
+        const name = it.next() orelse return null;
+        if (!validName(name)) return null;
+        const how: How = if (it.next()) |h| std.meta.stringToEnum(How, h) orelse return null else .stay;
+        if (it.next() != null) return null;
+        return .{ .map = .{ .name = name, .how = how } };
+    }
+    if (!validAction(text)) return null;
+    return .{ .do = .{ .name = text } };
+}
+/// The `do` text of a target that has one (`do`, `map`, `send`).
+pub fn actionText(a: std.mem.Allocator, t: Target) !?[]const u8 {
+    return switch (t) {
+        .do => |d| d.name,
+        .map => |m| if (m.how == .stay)
+            try std.fmt.allocPrint(a, "map {s}", .{m.name})
+        else
+            try std.fmt.allocPrint(a, "map {s} {s}", .{ m.name, @tagName(m.how) }),
+        .send => "send",
+        .exec, .unbind => null,
+    };
 }
 
-/// `esc` cancels and `backspace` goes up one level in leader mode.
+pub const Bind = struct {
+    map: []const u8 = root,
+    /// The keys as written, variables and all.
+    keys: []const u8,
+    seq: Sequence,
+    target: Target,
+    label: ?[]const u8 = null,
+    /// The label's short form, for narrow terminals.
+    short: ?[]const u8 = null,
+    /// The group the menu lists the bind under.
+    section: ?[]const u8 = null,
+    source: Source = .builtin,
+    /// Who registered it (registered binds).
+    owner: ?[]const u8 = null,
+    /// Active only while the focused pane's tags match (registered binds).
+    when: []const Tag = &.{},
+
+    /// The label, or what stands in for a missing one.
+    pub fn text(self: *const Bind) []const u8 {
+        return self.label orelse self.target.name();
+    }
+};
+
+/// A bind as config or a registrar gives it: exactly one of `do`, `exec` and
+/// `unbind`; `args` only with an action `do`.
+pub const BindSpec = struct {
+    map: []const u8 = root,
+    keys: []const u8 = "",
+    do: ?[]const u8 = null,
+    args: ?Value = null,
+    exec: ?[]const []const u8 = null,
+    unbind: bool = false,
+    label: ?[]const u8 = null,
+    short: ?[]const u8 = null,
+    section: ?[]const u8 = null,
+    when: []const Tag = &.{},
+};
+
+/// Accepts any well-formed action name: a client that does not know the
+/// server's verbs.
+pub fn anyAction(name: []const u8) bool {
+    _ = name;
+    return true;
+}
+pub const ParseOptions = struct {
+    vars: Vars = .{},
+    source: Source = .builtin,
+    owner: ?[]const u8 = null,
+    /// Whether an action name is known (client actions and verbs).
+    known: *const fn ([]const u8) bool = anyAction,
+};
+
+/// `esc` cancels a pending sequence and leaves a `stay` map; `backspace`
+/// goes back one key of a pending sequence.
 const esc_key: Chord = .{ .cp = 27 };
 const backspace_key: Chord = .{ .cp = 127 };
-/// `?` shows a sticky group's popup again.
-const help_key: Chord = .{ .cp = '?' };
-/// Keys that leader mode takes for itself, so no binding could ever run:
-/// `backspace` anywhere, and `esc` before the last key.
+/// Keys the router takes for itself while a sequence is pending, so no bind
+/// could ever run: `backspace` after the first key, and `esc` before the last.
 fn unreachableSequence(seq: *const Sequence) bool {
     for (seq.slice(), 0..) |c, i| {
-        if (c.eql(backspace_key) or (c.eql(esc_key) and i + 1 < seq.len)) return true;
+        if ((c.eql(backspace_key) and i > 0) or (c.eql(esc_key) and i + 1 < seq.len)) return true;
     }
     return false;
 }
-fn sameChords(x: []const Chord, y: []const Chord) bool {
-    if (x.len != y.len) return false;
-    for (x, y) |p, q| if (!p.eql(q)) return false;
-    return true;
+
+fn fail(a: std.mem.Allocator, param: []const u8, reason: []const u8) !Failure {
+    return .{ .param = try a.dupe(u8, param), .reason = reason };
 }
 
-/// `keys` scalars, parsed. A client sets these from its config: `leader`,
-/// `unlock` and `timeout_ms` still default to the values before the key-table change
-/// of 2026-11-08 (`ctrl+space`, `ctrl+alt+space`, 2000), not to the new defaults
-/// (`ctrl+a`, `ctrl+alt+a`, 0), because venomx and venom-desk read them until `keys.list`
-/// answers.
+/// A bind from its spec, copied into `a` (an arena). A failure names the
+/// spec field (`keys`, `do`, `args`, `exec.2`, `label`, `when`) and why.
+pub fn parseBind(a: std.mem.Allocator, b: BindSpec, opts: ParseOptions) !ParseResult(Bind) {
+    if (!validName(b.map)) return .{ .failed = try fail(a, "map", "map") };
+    const seq = parseSequenceIn(b.keys, opts.vars) orelse return .{
+        .failed = try fail(a, "keys", "key"),
+    };
+    if (unreachableSequence(&seq)) return .{ .failed = try fail(a, "keys", "reserved") };
+    inline for (.{ "label", "short", "section" }) |field| {
+        if (@field(b, field)) |l| if (!validLabel(l)) return .{
+            .failed = try fail(a, field, "label"),
+        };
+    }
+    if (b.when.len > tags.max_tags) return .{ .failed = try fail(a, "when", "count") };
+    for (b.when) |w| if (!tags.validKey(w.key) or !tags.validValue(w.value)) return .{
+        .failed = try fail(a, "when", "tag"),
+    };
+    const given = @as(u8, @intFromBool(b.do != null)) + @intFromBool(b.exec != null) + @intFromBool(b.unbind);
+    if (given != 1) return .{ .failed = try fail(a, "do", "target") };
+    var target: Target = undefined;
+    if (b.do) |text| {
+        const parsed = parseAction(text) orelse return .{ .failed = try fail(a, "do", "action") };
+        switch (parsed) {
+            .do => |d| {
+                if (!opts.known(d.name)) return .{ .failed = try fail(a, "do", "action") };
+                var args: ?Value = null;
+                if (b.args) |v| {
+                    if (v != .object or splicedValue(v)) return .{
+                        .failed = try fail(a, "args", "args"),
+                    };
+                    args = try copyValue(a, v, null);
+                }
+                target = .{ .do = .{ .name = try a.dupe(u8, d.name), .args = args } };
+            },
+            .map => |m| {
+                if (b.args != null) return .{ .failed = try fail(a, "args", "args") };
+                target = .{ .map = .{ .name = try a.dupe(u8, m.name), .how = m.how } };
+            },
+            else => {
+                if (b.args != null) return .{ .failed = try fail(a, "args", "args") };
+                target = parsed;
+            },
+        }
+    } else if (b.exec) |argv| {
+        if (b.args != null) return .{ .failed = try fail(a, "args", "args") };
+        if (argv.len == 0 or argv.len > 64) return .{ .failed = try fail(a, "exec", "exec") };
+        const out = try a.alloc([]const u8, argv.len);
+        for (argv, out, 0..) |arg, *dst, i| {
+            const bad = arg.len == 0 or arg.len > 4096 or
+                std.mem.indexOfScalar(u8, arg, 0) != null or
+                (i == 0 and (placeholder(arg) != null or optional(arg) != null));
+            if (bad or spliced(arg)) return .{
+                .failed = .{
+                    .param = try std.fmt.allocPrint(a, "exec.{d}", .{i}),
+                    .reason = if (bad) "exec" else "placeholder",
+                },
+            };
+            dst.* = try a.dupe(u8, arg);
+        }
+        target = .{ .exec = out };
+    } else {
+        if (b.args != null) return .{ .failed = try fail(a, "args", "args") };
+        target = .unbind;
+    }
+    const when = try a.alloc(Tag, b.when.len);
+    for (b.when, when) |w, *dst| dst.* = .{
+        .key = try a.dupe(u8, w.key),
+        .value = try a.dupe(u8, w.value),
+    };
+    return .{ .ok = .{
+        .map = try a.dupe(u8, b.map),
+        .keys = try a.dupe(u8, b.keys),
+        .seq = seq,
+        .target = target,
+        .label = if (b.label) |l| try a.dupe(u8, l) else null,
+        .short = if (b.short) |l| try a.dupe(u8, l) else null,
+        .section = if (b.section) |l| try a.dupe(u8, l) else null,
+        .source = opts.source,
+        .owner = if (opts.owner) |o| try a.dupe(u8, o) else null,
+        .when = when,
+    } };
+}
+
+/// The two binds a leader brings, built-in: in `root` it opens `main` for
+/// one bind, and pressed again there it goes to the pane. Add them when
+/// `Settings.leader` is set; a config bind of `leader` overrides the first.
+pub const leader_binds = [_]BindSpec{
+    .{ .keys = "leader", .do = "map main once", .label = "leader" },
+    .{ .map = main, .keys = "leader", .do = "send", .label = "send leader" },
+};
+
+/// A name for a level of keys (`w` before `w n`), for the menu and the popup.
+pub const Level = struct {
+    map: []const u8 = root,
+    seq: Sequence,
+    label: []const u8,
+    section: ?[]const u8 = null,
+};
+pub const LevelSpec = struct {
+    map: []const u8 = root,
+    keys: []const u8 = "",
+    label: []const u8 = "",
+    section: ?[]const u8 = null,
+};
+pub fn parseLevel(a: std.mem.Allocator, l: LevelSpec, vars: Vars) !ParseResult(Level) {
+    if (!validName(l.map)) return .{ .failed = try fail(a, "map", "map") };
+    const seq = parseSequenceIn(l.keys, vars) orelse return .{
+        .failed = try fail(a, "keys", "key"),
+    };
+    if (!validLabel(l.label)) return .{ .failed = try fail(a, "label", "label") };
+    if (l.section) |s| if (!validLabel(s)) return .{ .failed = try fail(a, "section", "label") };
+    return .{
+        .ok = .{
+            .map = try a.dupe(u8, l.map),
+            .seq = seq,
+            .label = try a.dupe(u8, l.label),
+            .section = if (l.section) |s| try a.dupe(u8, s) else null,
+        },
+    };
+}
+
+/// `keys` settings, parsed. `mod` is `alt` and there is no leader by default.
 pub const Settings = struct {
-    leader: Chord = parseChord("ctrl+space").?,
-    unlock: Chord = parseChord("ctrl+alt+space").?,
-    /// How long after a key the popup appears; 0 shows it at once.
-    popup_delay_ms: u32 = 200,
-    /// How long leader mode waits for a key; 0 waits forever.
+    mod: Mods = .{ .alt = true },
+    leader: ?Chord = null,
+    /// How long after a key the menu of what follows appears; 0 shows it at once.
+    menu_delay_ms: u32 = 200,
+    /// How long a pending sequence or a `once` map waits for a key; 0 waits
+    /// forever.
     timeout_ms: u32 = 2000,
+
+    pub fn vars(self: Settings) Vars {
+        return .{ .mod = self.mod, .leader = self.leader };
+    }
 };
 
-// ---------------------------------------------------------- keys.prefixes
-
-/// `keys.prefixes` entry: moves a table to another sub-prefix without
-/// restating its bindings.
-pub const PrefixConfig = struct {
-    name: []const u8 = "",
-    prefix: []const u8 = "",
-};
-pub const Prefix = struct { name: []const u8, prefix: Chord };
-/// One layer's `keys.prefixes`. A name given twice in a layer is an error.
-pub fn parsePrefixes(a: std.mem.Allocator, config: []const PrefixConfig) !ParseResult([]const Prefix) {
-    const out = try a.alloc(Prefix, config.len);
-    for (config, out, 0..) |c, *dst, i| {
-        if (!validName(c.name)) return .{ .failed = .{ .param = try std.fmt.allocPrint(a, "prefixes.{d}.name", .{i}), .reason = "name" } };
-        for (config[0..i]) |before| if (eq(u8, before.name, c.name)) return .{ .failed = .{ .param = try std.fmt.allocPrint(a, "prefixes.{d}.name", .{i}), .reason = "duplicate" } };
-        const prefix = parseChord(c.prefix) orelse return .{ .failed = .{ .param = try std.fmt.allocPrint(a, "prefixes.{d}.prefix", .{i}), .reason = "key" } };
-        if (prefix.eql(esc_key) or prefix.eql(backspace_key)) return .{ .failed = .{ .param = try std.fmt.allocPrint(a, "prefixes.{d}.prefix", .{i}), .reason = "reserved" } };
-        dst.* = .{ .name = try a.dupe(u8, c.name), .prefix = prefix };
-    }
-    return .{ .ok = out };
-}
-/// The two layers as one list: the user's entry wins for the same name.
-pub fn mergePrefixes(a: std.mem.Allocator, defaults: []const Prefix, user: []const Prefix) ![]const Prefix {
-    var out: std.ArrayList(Prefix) = .empty;
-    try out.appendSlice(a, user);
-    outer: for (defaults) |d| {
-        for (user) |u| if (eq(u8, u.name, d.name)) continue :outer;
-        try out.append(a, d);
-    }
-    return out.items;
-}
-/// The prefix a table named `name` registered with `registered` really has:
-/// a move applies only to a table that has a sub-prefix, so a table bound
-/// right after the leader stays there.
-pub fn effectivePrefix(moves: []const Prefix, name: []const u8, registered: ?Chord) ?Chord {
-    if (registered == null) return null;
-    for (moves) |m| if (eq(u8, m.name, name)) return m.prefix;
-    return registered;
-}
-
-/// The `keys` member of one config file, parsed alone: the
-/// caller reads the defaults file and the user file and keeps their layers
-/// apart. Lists every `keys` config field, because `parseLayerConfig` rejects any
-/// other name; a scalar is null when this file does not set it.
-pub const LayerConfig = struct {
-    leader: ?[]const u8 = null,
-    unlock: ?[]const u8 = null,
-    popup_delay_ms: ?u32 = null,
-    timeout_ms: ?u32 = null,
-    tables: []const TableConfig = &.{},
-    prefixes: []const PrefixConfig = &.{},
-};
-/// A field name that is not known anywhere under `keys` fails with its path as
-/// `param` and `unknown_field` as `reason` (`keys.tables.0.lable`), for a
-/// caller's `config check` to report; other top-level sections belong to the
-/// product and are not looked at.
-/// `error.Unreadable` when the bytes are not ZON, or `keys` has the wrong
-/// shape. Allocates in `a` (an arena).
-pub fn parseLayerConfig(a: std.mem.Allocator, bytes: []const u8) error{ OutOfMemory, Unreadable }!ParseResult(LayerConfig) {
-    const File = struct { keys: LayerConfig = .{} };
-    const src = try a.dupeSentinel(u8, bytes, 0);
-    // `ignore_unknown_fields` is all or nothing, and it has to stay on for the
-    // sibling sections, so the names under `keys` are checked first.
-    const ast = try std.zig.Ast.parse(a, src, .{ .mode = .zon });
-    if (ast.errors.len != 0) return error.Unreadable;
-    const zoir = try std.zig.ZonGen.generate(a, ast, .{});
-    if (zoir.hasCompileErrors()) return error.Unreadable;
-    switch (std.zig.Zoir.Node.Index.root.get(&zoir)) {
-        .struct_literal => |file| for (file.names, 0..) |name, i| {
-            if (!eq(u8, name.get(&zoir), "keys")) continue;
-            if (try unknownField(a, LayerConfig, &zoir, file.vals.at(@intCast(i)), "keys")) |param| return .{ .failed = .{ .param = param, .reason = "unknown_field" } };
-        },
-        else => {},
-    }
-    var diagnostics: std.zon.parse.Diagnostics = undefined;
-    const parsed = std.zon.parse.fromSlice(File, .{ .gpa = a, .arena = a, .source = src, .diagnostics = &diagnostics, .ignore_unknown_fields = true }) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.Unreadable;
-    return .{ .ok = parsed.keys };
-}
-/// The path of the first field under `node` that `T` does not have. A value of
-/// the wrong shape is not reported here: the typed parse fails on it.
-fn unknownField(a: std.mem.Allocator, comptime T: type, zoir: *const std.zig.Zoir, node: std.zig.Zoir.Node.Index, path: []const u8) error{OutOfMemory}!?[]const u8 {
-    switch (@typeInfo(T)) {
-        .optional => |o| return unknownField(a, o.child, zoir, node, path),
-        .pointer => |p| {
-            if (p.child == u8) return null;
-            const items = switch (node.get(zoir)) {
-                .array_literal => |x| x,
-                else => return null,
-            };
-            for (0..items.len) |i| {
-                const at = try std.fmt.allocPrint(a, "{s}.{d}", .{ path, i });
-                if (try unknownField(a, p.child, zoir, items.at(@intCast(i)), at)) |found| return found;
-            }
-        },
-        .@"struct" => |s| {
-            const lit = switch (node.get(zoir)) {
-                .struct_literal => |x| x,
-                else => return null,
-            };
-            names: for (lit.names, 0..) |n, i| {
-                const name = n.get(zoir);
-                const at = try std.fmt.allocPrint(a, "{s}.{s}", .{ path, name });
-                inline for (s.field_names, s.field_types) |field, F| if (eq(u8, name, field)) {
-                    if (try unknownField(a, F, zoir, lit.vals.at(@intCast(i)), at)) |found| return found;
-                    continue :names;
-                };
-                return at;
-            }
-        },
-        else => {},
-    }
-    return null;
-}
-
-/// Table activity for `when`; null treats every table as active (reports).
+/// Bind activity for `when`; null treats every bind as active (reports).
 pub const Active = struct {
     ctx: *const anyopaque,
     f: *const fn (*const anyopaque, []const Tag) bool,
-    /// Tables whose `when` the focused pane's tags match. An empty filter is
+    /// Binds whose `when` the focused pane's tags match. An empty filter is
     /// active on any pane (and with no pane focused).
     pub fn matching(t: *const tags.Tags) Active {
         return .{ .ctx = t, .f = struct {
@@ -557,668 +809,215 @@ pub const Active = struct {
             }
         }.f };
     }
+    fn on(active: ?Active, when: []const Tag) bool {
+        const act = active orelse return true;
+        return act.f(act.ctx, when);
+    }
 };
 
-/// What a product plugs into `Tables`: how its local commands are named.
-/// `knownVerb` checks `.verb` targets against the product's verb schema;
-/// a client that does not know the daemon's schema accepts any name.
-pub fn Hooks(comptime Local: type) type {
-    return struct {
-        parseLocal: *const fn ([]const u8) ?Local,
-        localName: *const fn (Local) []const u8,
-        knownVerb: *const fn ([]const u8) bool = anyVerb,
-    };
-}
-fn anyVerb(name: []const u8) bool {
-    return name.len > 0;
-}
+// -------------------------------------------------------------- resolution
 
-/// Tables, resolution and the leader state machine over a product's
-/// `Local` command type.
-pub fn Tables(comptime Local: type, comptime hooks: Hooks(Local)) type {
-    return struct {
-        pub const Target = union(enum) {
-            local: Local,
-            /// A schema verb with its params as JSON object text.
-            verb: struct { name: []const u8, args: []const u8 },
-            /// An argv the client runs with no shell and no venomx token.
-            exec: []const []const u8,
+/// Two binds of one map that cannot both be reached: one's keys equal or
+/// begin the other's (`g` and `g g`), and their `when` filters can match one
+/// pane together. `overlap`: same source, the first one given is kept.
+/// `override`: the higher source is kept.
+pub const Problem = struct {
+    pub const Kind = enum { overlap, override };
+    kind: Kind,
+    /// The bind dropped.
+    bind: *const Bind,
+    /// The bind kept over it.
+    by: *const Bind,
+};
 
-            pub fn eql(x: Target, y: Target) bool {
-                return switch (x) {
-                    .local => |l| y == .local and std.meta.eql(l, y.local),
-                    .verb => |v| y == .verb and eq(u8, v.name, y.verb.name) and eq(u8, v.args, y.verb.args),
-                    .exec => |argv| y == .exec and argv.len == y.exec.len and for (argv, y.exec) |p, q| {
-                        if (!eq(u8, p, q)) break false;
-                    } else true,
-                };
+/// One key that may follow what was typed: one row of the popup or menu.
+pub const Next = struct {
+    key: Chord,
+    /// The first bind reached through it.
+    bind: *const Bind,
+    /// More keys follow before a bind runs: a `+` row.
+    more: bool,
+    /// The bind's label; for a `more` row the level's label, or `…`.
+    label: []const u8,
+
+    /// Binds with the same target and label share one row.
+    pub fn sameRow(x: Next, y: Next) bool {
+        if (x.more or y.more or !eq(u8, x.label, y.label)) return false;
+        return x.bind.target.eql(y.bind.target);
+    }
+};
+
+/// Every bind resolved: what each map holds, and the problems.
+pub const Keymap = struct {
+    /// The binds kept, highest source first, in the order given within one
+    /// source. No `unbind` among them.
+    binds: []const *const Bind = &.{},
+    problems: []const Problem = &.{},
+    levels: []const Level = &.{},
+
+    pub const Match = union(enum) { none, partial, exact: *const Bind };
+
+    /// Resolve `binds` (any maps, any sources). Allocates the lists in `a`
+    /// (an arena); they point into `binds` and `levels`, which must outlive
+    /// the keymap.
+    pub fn resolve(a: std.mem.Allocator, binds: []const Bind, levels: []const Level) !Keymap {
+        const order = try a.alloc(*const Bind, binds.len);
+        for (binds, order) |*b, *o| o.* = b;
+        std.mem.sort(*const Bind, order, {}, struct {
+            fn gt(_: void, x: *const Bind, y: *const Bind) bool {
+                return @backingInt(x.source) > @backingInt(y.source);
             }
-            /// What the popup shows for a binding with no label.
-            pub fn name(self: Target) []const u8 {
-                return switch (self) {
-                    .local => |l| hooks.localName(l),
-                    .verb => |v| v.name,
-                    .exec => |argv| argv[0],
-                };
+        }.gt);
+        var kept: std.ArrayList(*const Bind) = .empty;
+        var problems: std.ArrayList(Problem) = .empty;
+        outer: for (order) |b| {
+            for (kept.items) |k| {
+                if (!eq(u8, k.map, b.map) or !k.seq.overlaps(&b.seq) or !tags.compatible(k.when, b.when)) continue;
+                try problems.append(a, .{
+                    .kind = if (k.source == b.source) .overlap else .override,
+                    .bind = b,
+                    .by = k,
+                });
+                continue :outer;
             }
-        };
-        pub const Binding = struct {
-            /// The key text as written.
-            key: []const u8,
-            seq: Sequence,
-            target: Target,
-            label: ?[]const u8 = null,
-
-            /// The label, or what stands in for a missing one.
-            pub fn text(self: *const Binding) []const u8 {
-                return self.label orelse self.target.name();
-            }
-        };
-        pub const Table = struct {
-            name: []const u8,
-            layer: Layer,
-            /// The sub-prefix key; null binds right after the leader.
-            prefix: ?Chord = null,
-            /// Names the sub-prefix in the popup; null shows `name`.
-            label: ?[]const u8 = null,
-            when: []const Tag = &.{},
-            /// Named inner prefixes, relative to `prefix`.
-            groups: []const Group = &.{},
-            bindings: []const Binding,
-            /// Registering principal (product layer).
-            source: ?[]const u8 = null,
-        };
-
-        /// A built-in binding, checked at compile time.
-        pub fn binding(comptime key: []const u8, comptime target: Target) Binding {
-            return .{ .key = key, .seq = parseSequence(key) orelse @compileError("bad built-in key: " ++ key), .target = target };
+            try kept.append(a, b);
         }
-        /// A built-in binding with a popup label.
-        pub fn labeled(comptime key: []const u8, comptime target: Target, comptime label: []const u8) Binding {
-            if (label.len == 0 or label.len > max_label) @compileError("bad built-in label: " ++ label);
-            var b = binding(key, target);
-            b.label = label;
-            return b;
-        }
+        var out: std.ArrayList(*const Bind) = .empty;
+        for (kept.items) |b| if (b.target != .unbind) try out.append(a, b);
+        return .{ .binds = out.items, .problems = problems.items, .levels = levels };
+    }
 
-        pub fn parseBinding(a: std.mem.Allocator, b: BindingConfig, param: []const u8) !ParseResult(Binding) {
-            const seq = parseSequence(b.key) orelse return .{ .failed = .{ .param = try std.fmt.allocPrint(a, "{s}.key", .{param}), .reason = "key" } };
-            if (unreachableSequence(&seq)) return .{ .failed = .{ .param = try std.fmt.allocPrint(a, "{s}.key", .{param}), .reason = "reserved" } };
-            if (b.label) |l| if (!validLabel(l)) return .{ .failed = .{ .param = try std.fmt.allocPrint(a, "{s}.label", .{param}), .reason = "label" } };
-            const given = @as(u8, @intFromBool(b.local != null)) + @intFromBool(b.verb != null) + @intFromBool(b.exec != null);
-            if (given != 1 or (b.args != null and b.verb == null)) return .{ .failed = .{ .param = param, .reason = "target" } };
-            var target: Target = undefined;
-            if (b.local) |name| {
-                target = .{ .local = hooks.parseLocal(name) orelse return .{ .failed = .{ .param = try std.fmt.allocPrint(a, "{s}.local", .{param}), .reason = "local" } } };
-            } else if (b.verb) |name| {
-                if (!hooks.knownVerb(name)) return .{ .failed = .{ .param = try std.fmt.allocPrint(a, "{s}.verb", .{param}), .reason = "verb" } };
-                const args = b.args orelse "{}";
-                const parsed = std.json.parseFromSliceLeaky(Value, a, args, .{}) catch return .{ .failed = .{ .param = try std.fmt.allocPrint(a, "{s}.args", .{param}), .reason = "args" } };
-                if (parsed != .object or splicedValue(parsed)) return .{ .failed = .{ .param = try std.fmt.allocPrint(a, "{s}.args", .{param}), .reason = "args" } };
-                target = .{ .verb = .{ .name = try a.dupe(u8, name), .args = try a.dupe(u8, args) } };
-            } else {
-                const argv = b.exec.?;
-                if (argv.len == 0 or argv.len > 64) return .{ .failed = .{ .param = try std.fmt.allocPrint(a, "{s}.exec", .{param}), .reason = "exec" } };
-                const out = try a.alloc([]const u8, argv.len);
-                for (argv, out, 0..) |arg, *dst, i| {
-                    const bad = arg.len == 0 or arg.len > 4096 or std.mem.indexOfScalar(u8, arg, 0) != null or (i == 0 and placeholder(arg) != null);
-                    if (bad or spliced(arg)) return .{ .failed = .{ .param = try std.fmt.allocPrint(a, "{s}.exec.{d}", .{ param, i }), .reason = if (bad) "exec" else "placeholder" } };
-                    dst.* = try a.dupe(u8, arg);
-                }
-                target = .{ .exec = out };
-            }
-            return .{ .ok = .{ .key = try a.dupe(u8, b.key), .seq = seq, .target = target, .label = if (b.label) |l| try a.dupe(u8, l) else null } };
+    /// `keys` in `map`, among the binds active for `active`.
+    pub fn lookup(
+        self: *const Keymap,
+        map: []const u8,
+        keys: []const Chord,
+        active: ?Active,
+    ) Match {
+        var partial = false;
+        for (self.binds) |b| {
+            if (!eq(u8, b.map, map) or !Active.on(active, b.when) or !b.seq.startsWith(keys)) continue;
+            if (b.seq.len == keys.len) return .{ .exact = b };
+            partial = true;
         }
-
-        pub fn parseTable(a: std.mem.Allocator, t: TableConfig, layer: Layer) !ParseResult(Table) {
-            if (!validName(t.name)) return .{ .failed = .{ .param = "name", .reason = "name" } };
-            const prefix: ?Chord = if (t.prefix) |p| parseChord(p) orelse return .{ .failed = .{ .param = "prefix", .reason = "key" } } else null;
-            if (prefix) |p| if (p.eql(esc_key) or p.eql(backspace_key)) return .{ .failed = .{ .param = "prefix", .reason = "reserved" } };
-            if (t.label) |l| if (!validLabel(l)) return .{ .failed = .{ .param = "label", .reason = "label" } };
-            if (t.when.len > tags.max_tags) return .{ .failed = .{ .param = "when", .reason = "count" } };
-            for (t.when) |w| if (!tags.validKey(w.key) or !tags.validValue(w.value)) return .{ .failed = .{ .param = "when", .reason = "tag" } };
-            if (t.bind.len > max_bindings) return .{ .failed = .{ .param = "bindings", .reason = "count" } };
-            const out = try a.alloc(Binding, t.bind.len);
-            for (t.bind, out, 0..) |b, *dst, i| {
-                switch (try parseBinding(a, b, try std.fmt.allocPrint(a, "bindings.{d}", .{i}))) {
-                    .ok => |x| dst.* = x,
-                    .failed => |f| return .{ .failed = f },
-                }
-            }
-            const when = try a.alloc(Tag, t.when.len);
-            for (t.when, when) |w, *dst| dst.* = .{ .key = try a.dupe(u8, w.key), .value = try a.dupe(u8, w.value) };
-            if (t.groups.len > max_bindings) return .{ .failed = .{ .param = "groups", .reason = "count" } };
-            const groups = try a.alloc(Group, t.groups.len);
-            for (t.groups, groups, 0..) |g, *dst, i| {
-                switch (try parseGroup(a, g, out, groups[0..i], i)) {
-                    .ok => |x| dst.* = x,
-                    .failed => |f| return .{ .failed = f },
-                }
-            }
-            return .{ .ok = .{ .name = try a.dupe(u8, t.name), .layer = layer, .prefix = prefix, .label = if (t.label) |l| try a.dupe(u8, l) else null, .when = when, .groups = groups, .bindings = out } };
-        }
-        /// A group names an inner prefix, so it needs a binding under it, and
-        /// a key is never both a binding and a prefix.
-        fn parseGroup(a: std.mem.Allocator, g: GroupConfig, bindings: []const Binding, before: []const Group, i: usize) !ParseResult(Group) {
-            const seq = parseSequence(g.key) orelse return .{ .failed = .{ .param = try std.fmt.allocPrint(a, "groups.{d}.key", .{i}), .reason = "key" } };
-            if (!validLabel(g.label)) return .{ .failed = .{ .param = try std.fmt.allocPrint(a, "groups.{d}.label", .{i}), .reason = "label" } };
-            const inner = for (bindings) |b| {
-                if (b.seq.len > seq.len and b.seq.startsWith(seq.slice())) break true;
+        return if (partial) .partial else .none;
+    }
+    /// The distinct keys that may follow `pending` in `map`, in bind order.
+    pub fn next(
+        self: *const Keymap,
+        a: std.mem.Allocator,
+        map: []const u8,
+        pending: []const Chord,
+        active: ?Active,
+    ) ![]Next {
+        var out: std.ArrayList(Next) = .empty;
+        for (self.binds) |b| {
+            if (!eq(u8, b.map, map) or !Active.on(active, b.when)) continue;
+            if (b.seq.len <= pending.len or !b.seq.startsWith(pending)) continue;
+            const key = b.seq.keys[pending.len];
+            const dup = for (out.items) |x| {
+                if (x.key.eql(key)) break true;
             } else false;
-            for (before) |x| if (sameChords(x.seq.slice(), seq.slice())) return .{ .failed = .{ .param = try std.fmt.allocPrint(a, "groups.{d}.key", .{i}), .reason = "duplicate" } };
-            if (!inner) return .{ .failed = .{ .param = try std.fmt.allocPrint(a, "groups.{d}.key", .{i}), .reason = "group" } };
-            return .{ .ok = .{ .key = try a.dupe(u8, g.key), .seq = seq, .label = try a.dupe(u8, g.label), .sticky = g.sticky } };
+            if (dup) continue;
+            const more = b.seq.len > pending.len + 1;
+            const label = if (more) self.levelLabel(map, b.seq.keys[0 .. pending.len + 1]) orelse "…" else b.text();
+            try out.append(a, .{ .key = key, .bind = b, .more = more, .label = label });
         }
+        return out.items;
+    }
+    /// The label a level of `map` was given, if any.
+    pub fn levelLabel(self: *const Keymap, map: []const u8, keys: []const Chord) ?[]const u8 {
+        for (self.levels) |l| if (eq(u8, l.map, map) and sameChords(l.seq.slice(), keys)) return l.label;
+        return null;
+    }
+    /// One name per key typed in `map`: the level's label, else the key.
+    /// Allocates in `a`.
+    pub fn path(
+        self: *const Keymap,
+        a: std.mem.Allocator,
+        map: []const u8,
+        pending: []const Chord,
+    ) ![]const []const u8 {
+        const out = try a.alloc([]const u8, pending.len);
+        for (out, 0..) |*dst, i| dst.* = self.levelLabel(map, pending[0 .. i + 1]) orelse try chordText(a, pending[i]);
+        return out;
+    }
+};
+fn sameChords(x: []const Chord, y: []const Chord) bool {
+    if (x.len != y.len) return false;
+    for (x, y) |p, q| if (!p.eql(q)) return false;
+    return true;
+}
 
-        /// The tables with `keys.prefixes` applied, for `resolve` and
-        /// `tableJson`. Run it on the current tables each time they change:
-        /// the moves are config, not table state, so they survive a
-        /// registrar replacing a table. Allocates the list in `a`; the rest
-        /// stays shared with `tables`.
-        pub fn applyPrefixes(a: std.mem.Allocator, tables: []const Table, moves: []const Prefix) ![]Table {
-            const out = try a.dupe(Table, tables);
-            for (out) |*t| t.prefix = effectivePrefix(moves, t.name, t.prefix);
-            return out;
+// ---------------------------------------------------------------- JSON form
+
+/// One bind as `keys.list` reports it and clients read it back. `keys` is
+/// the canonical text, with the variables already substituted.
+pub fn bindJson(a: std.mem.Allocator, b: *const Bind) !Value {
+    var o: std.json.ObjectMap = .empty;
+    try o.put(a, "map", .{ .string = b.map });
+    try o.put(a, "keys", .{ .string = try b.seq.text(a) });
+    switch (b.target) {
+        .do => |d| {
+            try o.put(a, "do", .{ .string = d.name });
+            if (d.args) |v| try o.put(a, "args", v);
+        },
+        .exec => |argv| {
+            var arr: std.json.Array = .init(a);
+            for (argv) |x| try arr.append(.{ .string = x });
+            try o.put(a, "exec", .{ .array = arr });
+        },
+        .unbind => try o.put(a, "unbind", .{ .bool = true }),
+        .map, .send => try o.put(a, "do", .{ .string = (try actionText(a, b.target)).? }),
+    }
+    if (b.label) |l| try o.put(a, "label", .{ .string = l });
+    if (b.short) |l| try o.put(a, "short", .{ .string = l });
+    if (b.section) |l| try o.put(a, "section", .{ .string = l });
+    try o.put(a, "source", .{ .string = @tagName(b.source) });
+    if (b.owner) |s| try o.put(a, "owner", .{ .string = s });
+    if (b.when.len > 0) {
+        var when: std.json.Array = .init(a);
+        for (b.when) |w| {
+            var t: std.json.ObjectMap = .empty;
+            try t.put(a, "key", .{ .string = w.key });
+            try t.put(a, "value", .{ .string = w.value });
+            try when.append(.{ .object = t });
         }
-
-        // ---------------------------------------------------------- resolution
-
-        pub const Entry = struct {
-            seq: Sequence,
-            binding: *const Binding,
-            table: *const Table,
-        };
-        /// Two bindings of one layer that cannot both be reached.
-        pub const Conflict = struct { layer: Layer, key: []const u8, tables: [2][]const u8 };
-        /// A binding hidden by a higher layer.
-        pub const Shadow = struct { key: []const u8, table: []const u8, layer: Layer, by: []const u8, by_layer: Layer };
-        /// One key that may follow a pending sequence: one row of the leader
-        /// popup, with everything it needs to draw it.
-        pub const Next = struct {
-            key: Chord,
-            /// The first entry (in precedence order) reached through it.
-            entry: *const Entry,
-            /// More keys follow before a binding runs: a `+` row.
-            more: bool,
-            /// A binding's label (or its local action, verb or `argv[0]`). For
-            /// a `more` row: the group's label, the label or name of the table
-            /// it opens, or `…` for an inner prefix no group names.
-            label: []const u8,
-            /// A `more` row that opens a sticky group.
-            sticky: bool = false,
-
-            /// Bindings with the same target and label share one row.
-            pub fn sameRow(x: Next, y: Next) bool {
-                if (x.more or y.more or !eq(u8, x.label, y.label)) return false;
-                return x.entry.binding.target.eql(y.entry.binding.target);
-            }
-        };
-        pub const Resolved = struct {
-            entries: []const Entry = &.{},
-            conflicts: []const Conflict = &.{},
-            shadowed: []const Shadow = &.{},
-
-            pub const Match = union(enum) { none, partial, exact: *const Entry };
-            pub fn lookup(self: *const Resolved, keys: []const Chord) Match {
-                var partial = false;
-                for (self.entries) |*e| if (e.seq.startsWith(keys)) {
-                    if (e.seq.len == keys.len) return .{ .exact = e };
-                    partial = true;
-                };
-                return if (partial) .partial else .none;
-            }
-            /// The distinct keys that may follow `pending`, in entry order.
-            pub fn next(self: *const Resolved, a: std.mem.Allocator, pending: []const Chord) ![]Next {
-                var out: std.ArrayList(Next) = .empty;
-                for (self.entries) |*e| {
-                    if (e.seq.len <= pending.len or !e.seq.startsWith(pending)) continue;
-                    const key = e.seq.keys[pending.len];
-                    const dup = for (out.items) |x| {
-                        if (x.key.eql(key)) break true;
-                    } else false;
-                    if (dup) continue;
-                    const more = e.seq.len > pending.len + 1;
-                    var row: Next = .{ .key = key, .entry = e, .more = more, .label = e.binding.text() };
-                    if (more) {
-                        const inner: Sequence = blk: {
-                            var s = e.seq;
-                            s.len = @intCast(pending.len + 1);
-                            break :blk s;
-                        };
-                        row.label = self.prefixLabel(inner.slice()) orelse "…";
-                        if (self.group(inner.slice())) |g| row.sticky = g.sticky;
-                    }
-                    try out.append(a, row);
-                }
-                return out.items;
-            }
-            /// The group named by these keys, in the active tables.
-            pub fn group(self: *const Resolved, keys: []const Chord) ?*const Group {
-                for (self.entries) |*e| {
-                    if (!e.seq.startsWith(keys)) continue;
-                    const head: usize = @intFromBool(e.table.prefix != null);
-                    if (keys.len <= head) continue;
-                    for (e.table.groups) |*g| if (sameChords(g.seq.slice(), keys[head..])) return g;
-                }
-                return null;
-            }
-            /// A table's label or name for its prefix key, else the group's
-            /// label. Null for an inner prefix no group names.
-            fn prefixLabel(self: *const Resolved, keys: []const Chord) ?[]const u8 {
-                if (keys.len == 1) for (self.entries) |e| {
-                    const p = e.table.prefix orelse continue;
-                    if (p.eql(keys[0])) return e.table.label orelse e.table.name;
-                };
-                return if (self.group(keys)) |g| g.label else null;
-            }
-            /// Popup header: one name per key typed, by table and group
-            /// label. A key no table or group names shows as itself. The
-            /// client puts its own name in front. Allocates in `a`.
-            pub fn path(self: *const Resolved, a: std.mem.Allocator, pending: []const Chord) ![]const []const u8 {
-                const out = try a.alloc([]const u8, pending.len);
-                for (out, 0..) |*dst, i| dst.* = self.prefixLabel(pending[0 .. i + 1]) orelse try chordText(a, pending[i]);
-                return out;
-            }
-            /// The table whose sub-prefix `pending` is inside, if any.
-            pub fn prefixTable(self: *const Resolved, pending: []const Chord) ?*const Table {
-                if (pending.len == 0) return null;
-                for (self.entries) |e| if (e.table.prefix != null and e.seq.startsWith(pending)) return e.table;
-                return null;
-            }
-        };
-
-        /// Layer precedence. A higher layer wins for the same table name, the
-        /// same sub-prefix, and any binding whose sequence overlaps (one is a
-        /// prefix of the other). Within a layer such overlaps are conflicts;
-        /// the first one (in table order) is kept. Inactive tables (`when`)
-        /// take no part. Allocates into `a` (an arena); entries point into
-        /// `tables`.
-        pub fn resolve(a: std.mem.Allocator, tables: []const Table, active: ?Active) !Resolved {
-            var conflicts: std.ArrayList(Conflict) = .empty;
-            var shadowed: std.ArrayList(Shadow) = .empty;
-            // Highest layer first; table order within a layer.
-            const order = try a.alloc(*const Table, tables.len);
-            for (tables, order) |*t, *o| o.* = t;
-            std.mem.sort(*const Table, order, {}, struct {
-                fn gt(_: void, x: *const Table, y: *const Table) bool {
-                    return @backingInt(x.layer) > @backingInt(y.layer);
-                }
-            }.gt);
-            var kept: std.ArrayList(*const Table) = .empty;
-            outer: for (order) |t| {
-                if (active) |act| if (!act.f(act.ctx, t.when)) continue;
-                for (kept.items) |k| {
-                    const same_name = eq(u8, k.name, t.name);
-                    const same_prefix = t.prefix != null and k.prefix != null and k.prefix.?.eql(t.prefix.?);
-                    if (!same_name and !same_prefix) continue;
-                    if (k.layer == t.layer) {
-                        try conflicts.append(a, .{ .layer = t.layer, .key = if (t.prefix) |p| try chordText(a, p) else "", .tables = .{ k.name, t.name } });
-                    } else for (t.bindings) |*b| {
-                        try shadowed.append(a, .{ .key = try fullText(a, t, b), .table = t.name, .layer = t.layer, .by = k.name, .by_layer = k.layer });
-                    }
-                    continue :outer;
-                }
-                try kept.append(a, t);
-            }
-            var entries: std.ArrayList(Entry) = .empty;
-            for (kept.items) |t| for (t.bindings) |*b| {
-                var seq: Sequence = .{};
-                if (t.prefix) |p| _ = seq.push(p);
-                for (b.seq.slice()) |c| _ = seq.push(c);
-                const e: Entry = .{ .seq = seq, .binding = b, .table = t };
-                const winner = for (entries.items) |*w| {
-                    if (w.seq.overlaps(&e.seq)) break w;
-                } else null;
-                if (winner) |w| {
-                    if (w.table.layer == t.layer) {
-                        try conflicts.append(a, .{ .layer = t.layer, .key = try seq.text(a), .tables = .{ w.table.name, t.name } });
-                    } else try shadowed.append(a, .{ .key = try seq.text(a), .table = t.name, .layer = t.layer, .by = w.table.name, .by_layer = w.table.layer });
-                    continue;
-                }
-                try entries.append(a, e);
-            };
-            return .{ .entries = entries.items, .conflicts = conflicts.items, .shadowed = shadowed.items };
-        }
-        fn fullText(a: std.mem.Allocator, t: *const Table, b: *const Binding) ![]u8 {
-            if (t.prefix) |p| return std.fmt.allocPrint(a, "{s} {s}", .{ try chordText(a, p), b.key });
-            return a.dupe(u8, b.key);
-        }
-
-        // ----------------------------------------------------------- JSON form
-
-        /// One table as `keys.list` reports it and clients read it back.
-        pub fn tableJson(a: std.mem.Allocator, t: *const Table) !Value {
-            var bindings: std.json.Array = .init(a);
-            for (t.bindings) |b| {
-                var o: std.json.ObjectMap = .empty;
-                try o.put(a, "key", .{ .string = b.key });
-                if (b.label) |l| try o.put(a, "label", .{ .string = l });
-                switch (b.target) {
-                    .local => |c| try o.put(a, "local", .{ .string = hooks.localName(c) }),
-                    .verb => |v| {
-                        try o.put(a, "verb", .{ .string = v.name });
-                        try o.put(a, "args", .{ .string = v.args });
-                    },
-                    .exec => |argv| {
-                        var arr: std.json.Array = .init(a);
-                        for (argv) |x| try arr.append(.{ .string = x });
-                        try o.put(a, "exec", .{ .array = arr });
-                    },
-                }
-                try bindings.append(.{ .object = o });
-            }
-            var when: std.json.Array = .init(a);
-            for (t.when) |w| {
-                var o: std.json.ObjectMap = .empty;
-                try o.put(a, "key", .{ .string = w.key });
-                try o.put(a, "value", .{ .string = w.value });
-                try when.append(.{ .object = o });
-            }
-            var o: std.json.ObjectMap = .empty;
-            try o.put(a, "name", .{ .string = t.name });
-            try o.put(a, "layer", .{ .string = @tagName(t.layer) });
-            if (t.prefix) |p| try o.put(a, "prefix", .{ .string = try chordText(a, p) });
-            if (t.label) |l| try o.put(a, "label", .{ .string = l });
-            try o.put(a, "when", .{ .array = when });
-            if (t.groups.len > 0) {
-                var groups: std.json.Array = .init(a);
-                for (t.groups) |g| {
-                    var go: std.json.ObjectMap = .empty;
-                    try go.put(a, "key", .{ .string = g.key });
-                    try go.put(a, "label", .{ .string = g.label });
-                    if (g.sticky) try go.put(a, "sticky", .{ .bool = true });
-                    try groups.append(.{ .object = go });
-                }
-                try o.put(a, "groups", .{ .array = groups });
-            }
-            try o.put(a, "bindings", .{ .array = bindings });
-            if (t.source) |s| try o.put(a, "source", .{ .string = s });
-            return .{ .object = o };
-        }
-        /// A table record from JSON into `a`; null when it is not a valid
-        /// table (unknown layer, local command or verb, bad key, …).
-        pub fn tableFromJson(a: std.mem.Allocator, v: Value) !?Table {
-            if (v != .object) return null;
-            const o = v.object;
-            const layer = std.meta.stringToEnum(Layer, str(o.get("layer")) orelse return null) orelse return null;
-            var t: TableConfig = .{ .name = str(o.get("name")) orelse return null, .prefix = str(o.get("prefix")) };
-            if (o.get("label")) |l| t.label = if (l == .string) l.string else return null;
-            if (o.get("when")) |w| t.when = (try tagsFromJson(a, w)) orelse return null;
-            if (o.get("groups")) |g| t.groups = (try groupConfigsFromJson(a, g)) orelse return null;
-            const items = if (o.get("bindings")) |b| (if (b == .array) b.array.items else return null) else &.{};
-            const bind = try a.alloc(BindingConfig, items.len);
-            for (items, bind) |item, *dst| dst.* = (try bindingConfigFromJson(a, item)) orelse return null;
-            t.bind = bind;
-            var out = switch (try parseTable(a, t, layer)) {
-                .ok => |x| x,
-                .failed => return null,
-            };
-            if (str(o.get("source"))) |s| out.source = try a.dupe(u8, s);
-            return out;
-        }
-
-        // ------------------------------------------------------- leader state
-
-        /// Per-client key state: normal, leader (with the
-        /// keys typed after it and the tables active when it was pressed, or
-        /// at the last `refocus`), or locked. Only the leader is intercepted in normal mode and only
-        /// the unlock key in lock mode; every other key passes.
-        ///
-        /// In leader mode every key is swallowed. `esc` always ends it; a
-        /// binding for `escape` at the current level runs as it does, which
-        /// is how a client clears its selection. `backspace` goes up
-        /// one level, and out of leader mode from the root. An unbound key
-        /// ends it. A sticky group's binding runs without leaving the group.
-        pub const Router = struct {
-            pub const Mode = enum { normal, leader, locked };
-            pub const Outcome = union(enum) {
-                /// Not intercepted: send the key to the focused pane.
-                pass,
-                /// At the root of leader mode: the leader was pressed, or
-                /// `backspace` came back up.
-                leader,
-                /// Inside a sequence or sub-prefix: more keys follow.
-                partial,
-                /// Leader twice: send the leader key itself to the pane.
-                send_leader,
-                /// A binding matched. It points into the tables given to
-                /// `feed`. Leader mode ended, unless the binding is in a
-                /// sticky group: `pending` tells which.
-                run: *const Binding,
-                /// Lock mode ended.
-                unlocked,
-                /// Leader mode was cancelled and the key swallowed: an unbound
-                /// key, `esc`, or `backspace` at the root. Holds what was typed,
-                /// that key last.
-                unbound: Sequence,
-                /// More keys than any binding has; leader mode ended.
-                overflow,
-            };
-
-            gpa: std.mem.Allocator,
-            mode: Mode = .normal,
-            arena: ?std.heap.ArenaAllocator = null,
-            resolved: Resolved = .{},
-            seq: Sequence = .{},
-            deadline: i64 = no_deadline,
-            popup_hidden: bool = false,
-
-            /// `deadline` while `keys.timeout_ms` is 0: no timeout.
-            pub const no_deadline = std.math.maxInt(i64);
-            fn deadlineAfter(settings: Settings, now: i64) i64 {
-                return if (settings.timeout_ms == 0) no_deadline else now + settings.timeout_ms;
-            }
-
-            pub fn init(gpa: std.mem.Allocator) Router {
-                return .{ .gpa = gpa };
-            }
-            pub fn deinit(self: *Router) void {
-                self.end();
-            }
-            /// The chord to `feed` for a host key; the arguments are `fromKey`'s
-            /// and the key's Kitty base-layout key. On a non-Latin layout a Kitty
-            /// host reports the layout's character with the Latin key as its base
-            /// (`CSI 945::97;5u`), and tables are in Latin: fall back to the base,
-            /// unless the character itself is the leader, the unlock key or a
-            /// binding at this level. The pane still gets the key as it came.
-            pub fn chordOf(self: *const Router, settings: Settings, cp: u21, mods: Mods, shifted: ?u21, text: ?[]const u8, base_layout: ?u21) Chord {
-                const exact = fromKey(cp, mods, shifted, text);
-                const base = base_layout orelse return exact;
-                if (cp < 0x80 or cp >= named_base or base >= 0x80) return exact;
-                if (exact.eql(settings.leader) or exact.eql(settings.unlock)) return exact;
-                if (self.pending()) {
-                    var typed = self.seq;
-                    if (typed.push(exact) and self.resolved.lookup(typed.slice()) != .none) return exact;
-                }
-                return fromKey(base, mods, null, null);
-            }
-            /// One key. `tables` must outlive leader mode; `active` is read
-            /// when the leader is pressed, and after that only by `refocus`.
-            pub fn feed(self: *Router, settings: Settings, tables: []const Table, active: ?Active, ch: Chord, now: i64) !Outcome {
-                switch (self.mode) {
-                    .locked => {
-                        if (!ch.eql(settings.unlock)) return .pass;
-                        self.mode = .normal;
-                        return .unlocked;
-                    },
-                    .normal => {
-                        if (!ch.eql(settings.leader)) return .pass;
-                        try self.begin(tables, active, deadlineAfter(settings, now));
-                        return .leader;
-                    },
-                    .leader => {},
-                }
-                if (self.seq.len == 0 and ch.eql(settings.leader)) {
-                    self.end();
-                    return .send_leader;
-                }
-                if (ch.eql(esc_key)) return self.cancel(ch);
-                if (ch.eql(backspace_key)) {
-                    if (self.seq.len == 0) return self.cancel(ch);
-                    self.seq.len -= 1;
-                    self.popup_hidden = false;
-                    self.deadline = deadlineAfter(settings, now);
-                    return if (self.seq.len == 0) .leader else .partial;
-                }
-                if (!self.seq.push(ch)) {
-                    self.end();
-                    return .overflow;
-                }
-                switch (self.resolved.lookup(self.seq.slice())) {
-                    .exact => |e| {
-                        const b = e.binding;
-                        if (self.stickyLevel()) |level| {
-                            self.seq.len = level;
-                            self.popup_hidden = true;
-                            self.deadline = deadlineAfter(settings, now);
-                        } else self.end();
-                        return .{ .run = b };
-                    },
-                    .partial => {
-                        self.popup_hidden = false;
-                        self.deadline = deadlineAfter(settings, now);
-                        return .partial;
-                    },
-                    .none => {
-                        self.seq.len -= 1;
-                        if (ch.eql(help_key) and self.stickyGroup() != null) {
-                            self.popup_hidden = false;
-                            self.deadline = deadlineAfter(settings, now);
-                            return .partial;
-                        }
-                        return self.cancel(ch);
-                    },
-                }
-            }
-            /// End leader mode on `ch`, which is not part of `seq` yet. A
-            /// bound `escape` still runs.
-            fn cancel(self: *Router, ch: Chord) Outcome {
-                var typed = self.seq;
-                _ = typed.push(ch);
-                // The entry lives in the arena `end` frees; the binding does not.
-                const bound: ?*const Binding = switch (self.resolved.lookup(typed.slice())) {
-                    .exact => |e| e.binding,
-                    else => null,
-                };
-                self.end();
-                if (ch.eql(esc_key)) if (bound) |b| return .{ .run = b };
-                return .{ .unbound = typed };
-            }
-            /// How many of the typed keys lead to the innermost sticky group
-            /// around the binding they reach, if any.
-            fn stickyLevel(self: *const Router) ?u8 {
-                var n = self.seq.len - 1;
-                while (n > 0) : (n -= 1) {
-                    if (self.resolved.group(self.seq.keys[0..n])) |g| if (g.sticky) return n;
-                }
-                return null;
-            }
-            /// Enter leader mode with the tables active now.
-            pub fn begin(self: *Router, tables: []const Table, active: ?Active, deadline: i64) !void {
-                self.end();
-                var arena = std.heap.ArenaAllocator.init(self.gpa);
-                errdefer arena.deinit();
-                self.resolved = try resolve(arena.allocator(), tables, active);
-                self.arena = arena;
-                self.mode = .leader;
-                self.deadline = deadline;
-            }
-            /// The client's focus moved during leader mode. Resolves
-            /// `tables` again for `active`, the new pane's. Leader mode goes on
-            /// if the typed keys still lead somewhere, and ends if they do not.
-            /// Nothing runs and the deadline stays: this is not a key. A popup a
-            /// sticky group hid stays hidden while the keys are still in one. True when it just ended leader mode; a client redraws
-            /// either way, since the popup's rows can change.
-            pub fn refocus(self: *Router, tables: []const Table, active: ?Active) !bool {
-                if (self.mode != .leader) return false;
-                var arena = std.heap.ArenaAllocator.init(self.gpa);
-                errdefer arena.deinit();
-                const resolved = try resolve(arena.allocator(), tables, active);
-                if (self.seq.len > 0 and resolved.lookup(self.seq.slice()) != .partial) {
-                    arena.deinit();
-                    self.end();
-                    return true;
-                }
-                if (self.arena) |*x| x.deinit();
-                self.arena = arena;
-                self.resolved = resolved;
-                // Only a sticky group keeps its popup down: the same prefix can
-                // be plain on the new pane, where nothing else would bring it up.
-                if (self.stickyGroup() == null) self.popup_hidden = false;
-                return false;
-            }
-            /// Leave leader mode (lock mode is kept).
-            pub fn end(self: *Router) void {
-                if (self.arena) |*x| x.deinit();
-                self.arena = null;
-                self.resolved = .{};
-                self.seq = .{};
-                self.popup_hidden = false;
-                self.deadline = no_deadline;
-                if (self.mode == .leader) self.mode = .normal;
-            }
-            /// Lock mode: pass every key until the unlock key.
-            pub fn lock(self: *Router) void {
-                self.end();
-                self.mode = .locked;
-            }
-            /// Leader mode ends after `timeout_ms` without a key, and never
-            /// when that is 0. True when it just ended.
-            pub fn tick(self: *Router, now: i64) bool {
-                if (self.mode != .leader or now < self.deadline) return false;
-                self.end();
-                return true;
-            }
-            pub fn pending(self: *const Router) bool {
-                return self.mode == .leader;
-            }
-            pub fn locked(self: *const Router) bool {
-                return self.mode == .locked;
-            }
-            /// The table whose sub-prefix is pending.
-            pub fn table(self: *const Router) ?*const Table {
-                return if (self.mode == .leader) self.resolved.prefixTable(self.seq.slice()) else null;
-            }
-            /// The sticky group the client is in, if any.
-            pub fn stickyGroup(self: *const Router) ?*const Group {
-                if (self.mode != .leader) return null;
-                const g = self.resolved.group(self.seq.slice()) orelse return null;
-                return if (g.sticky) g else null;
-            }
-            /// A sticky group's popup stays hidden after a binding runs,
-            /// until `?` (or another level) shows it.
-            pub fn popupHidden(self: *const Router) bool {
-                return self.popup_hidden;
-            }
-            /// When `tick` next ends leader mode; null when nothing will. A
-            /// client's event loop need not wake for it otherwise.
-            pub fn nextDeadline(self: *const Router) ?i64 {
-                return if (self.mode != .leader or self.deadline == no_deadline) null else self.deadline;
-            }
-            /// `venomx.mode` text: empty, `LOCK`, `LEADER`,
-            /// `LEADER <table>` inside a sub-prefix, or `LEADER <group>` in a
-            /// sticky group. Allocated in `a` when it names one.
-            pub fn modeText(self: *const Router, a: std.mem.Allocator) ![]const u8 {
-                return switch (self.mode) {
-                    .normal => "",
-                    .locked => "LOCK",
-                    .leader => if (self.stickyGroup()) |g|
-                        std.fmt.allocPrint(a, "LEADER {s}", .{g.label})
-                    else if (self.table()) |t|
-                        std.fmt.allocPrint(a, "LEADER {s}", .{t.name})
-                    else
-                        "LEADER",
-                };
-            }
-            /// Which-key: the next keys after what was typed.
-            pub fn next(self: *const Router, a: std.mem.Allocator) ![]Next {
-                return self.resolved.next(a, self.seq.slice());
-            }
-            /// The popup header for what was typed (`Resolved.path`).
-            pub fn path(self: *const Router, a: std.mem.Allocator) ![]const []const u8 {
-                return self.resolved.path(a, self.seq.slice());
-            }
-        };
+        try o.put(a, "when", .{ .array = when });
+    }
+    return .{ .object = o };
+}
+/// A bind record from JSON into `a`; null when it is not a valid bind.
+/// `source` and `owner` in the record win over `opts`.
+pub fn bindFromJson(a: std.mem.Allocator, v: Value, opts: ParseOptions) !?Bind {
+    if (v != .object) return null;
+    const o = v.object;
+    var spec: BindSpec = .{
+        .keys = str(o.get("keys")) orelse return null,
+        .do = str(o.get("do")),
+        .args = o.get("args"),
+    };
+    if (o.get("map")) |m| spec.map = if (m == .string) m.string else return null;
+    inline for (.{ "label", "short", "section" }) |field| {
+        if (o.get(field)) |l| @field(spec, field) = if (l == .string) l.string else return null;
+    }
+    if (o.get("unbind")) |u| spec.unbind = if (u == .bool) u.bool else return null;
+    if (o.get("exec")) |e| {
+        if (e != .array) return null;
+        const argv = try a.alloc([]const u8, e.array.items.len);
+        for (e.array.items, argv) |x, *dst| dst.* = if (x == .string) x.string else return null;
+        spec.exec = argv;
+    }
+    if (o.get("when")) |w| spec.when = (try tagsFromJson(a, w)) orelse return null;
+    var with = opts;
+    if (o.get("source")) |s| with.source = std.meta.stringToEnum(
+        Source,
+        if (s == .string) s.string else return null,
+    ) orelse return null;
+    if (o.get("owner")) |s| with.owner = if (s == .string) s.string else return null;
+    return switch (try parseBind(a, spec, with)) {
+        .ok => |b| b,
+        .failed => null,
     };
 }
 
@@ -1232,38 +1031,355 @@ pub fn tagsFromJson(a: std.mem.Allocator, v: Value) !?[]Tag {
     const out = try a.alloc(Tag, v.array.items.len);
     for (v.array.items, out) |item, *dst| {
         if (item != .object) return null;
-        dst.* = .{ .key = str(item.object.get("key")) orelse return null, .value = str(item.object.get("value")) orelse return null };
+        dst.* = .{
+            .key = str(item.object.get("key")) orelse return null,
+            .value = str(item.object.get("value")) orelse return null,
+        };
     }
     return out;
-}
-/// One binding record (borrowed from `v`); null when malformed.
-pub fn bindingConfigFromJson(a: std.mem.Allocator, v: Value) !?BindingConfig {
-    if (v != .object) return null;
-    const o = v.object;
-    var b: BindingConfig = .{ .key = str(o.get("key")) orelse return null, .local = str(o.get("local")), .verb = str(o.get("verb")), .args = str(o.get("args")) };
-    if (o.get("label")) |l| b.label = if (l == .string) l.string else return null;
-    if (o.get("exec")) |e| {
-        if (e != .array) return null;
-        const argv = try a.alloc([]const u8, e.array.items.len);
-        for (e.array.items, argv) |x, *dst| dst.* = if (x == .string) x.string else return null;
-        b.exec = argv;
-    }
-    return b;
 }
 
-/// `[{key, label, sticky?}]` group records (borrowed from `v`); null when
-/// malformed.
-pub fn groupConfigsFromJson(a: std.mem.Allocator, v: Value) !?[]GroupConfig {
-    if (v != .array) return null;
-    const out = try a.alloc(GroupConfig, v.array.items.len);
-    for (v.array.items, out) |item, *dst| {
-        if (item != .object) return null;
-        const o = item.object;
-        dst.* = .{ .key = str(o.get("key")) orelse return null, .label = str(o.get("label")) orelse return null };
-        if (o.get("sticky")) |s| dst.sticky = if (s == .bool) s.bool else return null;
+// ------------------------------------------------------------------ router
+
+/// A map name held by value, so the router outlives the keymap it was fed.
+const Name = struct {
+    buf: [32]u8 = undefined,
+    len: u8 = 0,
+    fn set(self: *Name, text: []const u8) void {
+        if (eq(u8, text, root) or text.len > self.buf.len) {
+            self.len = 0;
+            return;
+        }
+        @memcpy(self.buf[0..text.len], text);
+        self.len = @intCast(text.len);
     }
-    return out;
-}
+    fn get(self: *const Name) []const u8 {
+        return if (self.len == 0) root else self.buf[0..self.len];
+    }
+    fn isRoot(self: *const Name) bool {
+        return self.len == 0;
+    }
+};
+
+/// Per-screen key state: the active map and how it was entered, and the keys
+/// of a pending sequence. It holds no allocation and no pointer into a
+/// keymap: every call takes the current one.
+///
+/// A key in a pending sequence continues it in the map it started in;
+/// `esc` cancels it (a bind of `escape` at that point runs instead), and
+/// `backspace` takes back the last key. Otherwise a key is looked up in the
+/// active map, then in `root` (not from a `pass` map). Unbound, it goes to the
+/// pane, but in a `once` map it ends the map and is swallowed, and in a `stay`
+/// map `esc` leaves the map.
+pub const Router = struct {
+    map: Name = .{},
+    how: How = .stay,
+    /// Where a `once` map goes back to.
+    back: Name = .{},
+    back_how: How = .stay,
+    /// The map the pending keys are matched in.
+    in: Name = .{},
+    seq: Sequence = .{},
+    deadline: i64 = no_deadline,
+
+    /// `deadline` with nothing pending, or while `timeout_ms` is 0.
+    pub const no_deadline = std.math.maxInt(i64);
+
+    pub const Outcome = union(enum) {
+        /// Send the key to the focused pane: unbound, or a `send` bind.
+        pass,
+        /// More keys follow.
+        partial,
+        /// A `do` or `exec` bind matched. It points into the keymap given.
+        run: *const Bind,
+        /// The active map changed: a `map` bind, `esc` out of a `stay` map,
+        /// or a `once` map ended without a bind.
+        map,
+        /// The key was swallowed: an unbound key in a pending sequence or a
+        /// `once` map, or `esc` or `backspace` ending a sequence. Holds what
+        /// was typed, that key last.
+        cancelled: Sequence,
+    };
+
+    pub fn feed(
+        self: *Router,
+        settings: Settings,
+        km: *const Keymap,
+        active: ?Active,
+        ch: Chord,
+        now: i64,
+    ) Outcome {
+        if (self.seq.len > 0) return self.feedPending(settings, km, active, ch, now);
+        const one = [_]Chord{ch};
+        const in_map = !self.map.isRoot();
+        if (in_map) {
+            const m = km.lookup(self.map.get(), &one, active);
+            if (m != .none) return self.step(settings, self.map.get(), m, ch, now);
+            if (self.how == .stay and ch.eql(esc_key)) {
+                self.reset();
+                return .map;
+            }
+        }
+        if (!in_map or self.how != .pass) {
+            const m = km.lookup(root, &one, active);
+            if (m != .none) return self.step(settings, root, m, ch, now);
+        }
+        if (self.how == .once) {
+            self.goBack();
+            var typed: Sequence = .{};
+            _ = typed.push(ch);
+            return .{ .cancelled = typed };
+        }
+        return .pass;
+    }
+    fn step(
+        self: *Router,
+        settings: Settings,
+        map: []const u8,
+        m: Keymap.Match,
+        ch: Chord,
+        now: i64,
+    ) Outcome {
+        switch (m) {
+            .exact => |b| return self.finish(settings, b, now),
+            .partial => {
+                var in: Name = .{};
+                in.set(map);
+                self.in = in;
+                _ = self.seq.push(ch);
+                self.deadline = deadlineAfter(settings, now);
+                return .partial;
+            },
+            .none => unreachable,
+        }
+    }
+    fn feedPending(
+        self: *Router,
+        settings: Settings,
+        km: *const Keymap,
+        active: ?Active,
+        ch: Chord,
+        now: i64,
+    ) Outcome {
+        if (ch.eql(esc_key)) return self.cancel(settings, km, active, ch, now);
+        if (ch.eql(backspace_key)) {
+            var typed = self.seq;
+            _ = typed.push(ch);
+            self.seq.len -= 1;
+            if (self.seq.len == 0) {
+                self.settle(settings, now);
+                return .{ .cancelled = typed };
+            }
+            self.deadline = deadlineAfter(settings, now);
+            return .partial;
+        }
+        if (!self.seq.push(ch)) return self.cancel(settings, km, active, ch, now);
+        switch (km.lookup(self.in.get(), self.seq.slice(), active)) {
+            .exact => |b| return self.finish(settings, b, now),
+            .partial => {
+                self.deadline = deadlineAfter(settings, now);
+                return .partial;
+            },
+            .none => {
+                self.seq.len -= 1;
+                return self.cancel(settings, km, active, ch, now);
+            },
+        }
+    }
+    /// End the pending sequence on `ch`, which is not part of `seq` yet. A
+    /// bound `escape` still runs.
+    fn cancel(
+        self: *Router,
+        settings: Settings,
+        km: *const Keymap,
+        active: ?Active,
+        ch: Chord,
+        now: i64,
+    ) Outcome {
+        var typed = self.seq;
+        const fits = typed.push(ch);
+        if (fits and ch.eql(esc_key)) switch (km.lookup(self.in.get(), typed.slice(), active)) {
+            .exact => |b| return self.finish(settings, b, now),
+            else => {},
+        };
+        self.seq = .{};
+        if (self.how == .once) self.goBack() else self.settle(settings, now);
+        return .{ .cancelled = typed };
+    }
+    fn finish(self: *Router, settings: Settings, b: *const Bind, now: i64) Outcome {
+        self.seq = .{};
+        switch (b.target) {
+            .map => |e| {
+                self.enter(e.name, e.how);
+                self.settle(settings, now);
+                return .map;
+            },
+            .send => {
+                if (self.how == .once) self.goBack();
+                self.settle(settings, now);
+                return .pass;
+            },
+            .do, .exec => {
+                if (self.how == .once) self.goBack();
+                self.settle(settings, now);
+                return .{ .run = b };
+            },
+            .unbind => {
+                self.settle(settings, now);
+                return .pass;
+            },
+        }
+    }
+    fn deadlineAfter(settings: Settings, now: i64) i64 {
+        return if (settings.timeout_ms == 0) no_deadline else now + settings.timeout_ms;
+    }
+    /// The deadline for the state now: a pending sequence or a `once` map waits.
+    fn settle(self: *Router, settings: Settings, now: i64) void {
+        self.deadline = if (self.seq.len > 0 or self.how == .once) deadlineAfter(settings, now) else no_deadline;
+    }
+    fn goBack(self: *Router) void {
+        self.map = self.back;
+        self.how = self.back_how;
+        self.back = .{};
+        self.back_how = .stay;
+        self.seq = .{};
+        self.deadline = no_deadline;
+    }
+
+    /// Enter `map`; `root` leaves every map. A `once` map remembers the map it
+    /// was entered from. Clears a pending sequence. The deadline of a `once`
+    /// map starts at the next `feed` or `settle`: call `tick` as usual.
+    pub fn enter(self: *Router, map: []const u8, how: How) void {
+        self.seq = .{};
+        if (eq(u8, map, root)) return self.reset();
+        if (how == .once) {
+            if (self.how != .once) {
+                self.back = self.map;
+                self.back_how = self.how;
+            }
+        } else {
+            self.back = .{};
+            self.back_how = .stay;
+        }
+        self.map.set(map);
+        self.how = how;
+    }
+    /// Back to `root`, nothing pending.
+    pub fn reset(self: *Router) void {
+        self.* = .{};
+    }
+    /// A pending sequence or a `once` map ends after `timeout_ms` without a
+    /// key. True when it just ended.
+    pub fn tick(self: *Router, now: i64) bool {
+        if (self.deadline == no_deadline or now < self.deadline) return false;
+        self.seq = .{};
+        if (self.how == .once) self.goBack() else self.deadline = no_deadline;
+        return true;
+    }
+    /// The focus moved: a pending sequence that no longer leads anywhere for
+    /// the new pane's binds ends. Nothing runs. True when it just ended.
+    pub fn refocus(self: *Router, km: *const Keymap, active: ?Active) bool {
+        if (self.seq.len == 0 or km.lookup(self.in.get(), self.seq.slice(), active) == .partial) return false;
+        self.seq = .{};
+        if (self.how != .once) self.deadline = no_deadline;
+        return true;
+    }
+
+    /// The chord to `feed` for a host key; the arguments are `fromKey`'s and
+    /// the key's Kitty base-layout key. The pane still gets the key as it
+    /// came.
+    ///
+    /// A Kitty host reports a shifted key as the key and Shift, with the
+    /// character it types as the shifted key (`CSI 50:34;4u`, `alt+shift+2`
+    /// typing `"` on a German layout). A bind spelled with `shift+` and the
+    /// key matches it first, on any layout: `alt+shift+2` is the same keys
+    /// everywhere, while the character Shift+2 types is not. Otherwise the
+    /// character (`alt+"`) matches, as a legacy host, which sends only the
+    /// character, gets it.
+    ///
+    /// On a non-Latin layout a Kitty host reports the layout's character with
+    /// the Latin key as its base (`CSI 945::97;5u`), and binds are in Latin:
+    /// fall back to the base, unless the character itself is bound here.
+    ///
+    /// A digit key that types a symbol without Shift (`&` on the 1 key of a
+    /// French layout, `CSI 38::49;3u`) is its digit first: `alt+1` and
+    /// `alt+shift+1` when bound, before the symbol's own bind.
+    pub fn chordOf(
+        self: *const Router,
+        km: *const Keymap,
+        active: ?Active,
+        cp: u21,
+        mods: Mods,
+        shifted: ?u21,
+        text: ?[]const u8,
+        base_layout: ?u21,
+    ) Chord {
+        const exact = fromKey(cp, mods, shifted, text);
+        const digit = digitKey(cp, base_layout);
+        if (mods.shift or digit) {
+            const keyed = fromKey(if (digit) base_layout.? else cp, mods, null, null);
+            if (!keyed.eql(exact) and self.bound(km, active, keyed)) return keyed;
+        }
+        const base = base_layout orelse return exact;
+        if (cp < 0x80 or cp >= named_base or base >= 0x80) return exact;
+        if (self.bound(km, active, exact)) return exact;
+        return fromKey(base, mods, null, null);
+    }
+    /// A symbol on a digit key, by its Kitty base-layout key.
+    fn digitKey(cp: u21, base_layout: ?u21) bool {
+        const base = base_layout orelse return false;
+        if (base < '0' or base > '9' or cp >= 0x80) return false;
+        return !std.ascii.isAlphanumeric(@intCast(cp));
+    }
+    fn bound(self: *const Router, km: *const Keymap, active: ?Active, ch: Chord) bool {
+        if (self.seq.len > 0) {
+            var typed = self.seq;
+            return typed.push(ch) and km.lookup(self.in.get(), typed.slice(), active) != .none;
+        }
+        const one = [_]Chord{ch};
+        if (!self.map.isRoot() and km.lookup(self.map.get(), &one, active) != .none) return true;
+        return (self.map.isRoot() or self.how != .pass) and km.lookup(root, &one, active) != .none;
+    }
+
+    /// The active map's name (`root` when none).
+    pub fn activeMap(self: *const Router) []const u8 {
+        return self.map.get();
+    }
+    pub fn activeHow(self: *const Router) How {
+        return self.how;
+    }
+    /// Keys are pending, or a `once` map waits for one: the popup's time.
+    pub fn pending(self: *const Router) bool {
+        return self.seq.len > 0 or self.how == .once;
+    }
+    /// When `tick` next ends something; null when nothing will.
+    pub fn nextDeadline(self: *const Router) ?i64 {
+        return if (self.deadline == no_deadline) null else self.deadline;
+    }
+    /// The map the next key is matched in first.
+    fn level(self: *const Router) []const u8 {
+        return if (self.seq.len > 0) self.in.get() else self.map.get();
+    }
+    /// What may follow: the binds of the pending level.
+    pub fn next(
+        self: *const Router,
+        a: std.mem.Allocator,
+        km: *const Keymap,
+        active: ?Active,
+    ) ![]Next {
+        return km.next(a, self.level(), self.seq.slice(), active);
+    }
+    /// The popup header: the map (unless `root`), then one name per key typed.
+    pub fn path(self: *const Router, a: std.mem.Allocator, km: *const Keymap) ![]const []const u8 {
+        const map = self.level();
+        const keys = try km.path(a, map, self.seq.slice());
+        if (eq(u8, map, root)) return keys;
+        const out = try a.alloc([]const u8, keys.len + 1);
+        out[0] = try a.dupe(u8, map);
+        @memcpy(out[1..], keys);
+        return out;
+    }
+};
 
 test {
     _ = @import("keys_tests.zig");

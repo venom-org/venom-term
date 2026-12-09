@@ -1,9 +1,12 @@
 //! Literal plain-text export and hydration tests.
 const std = @import("std");
-const Vt = @import("vt.zig").Vt;
-const Style = @import("vt.zig").Style;
+const Vt = @import("root.zig").Vt;
+const Style = @import("root.zig").Style;
 const a = std.testing.allocator;
-const unlimited: Vt.PlainLimits = .{ .max_rows = Vt.plain_max_rows, .max_bytes = Vt.plain_max_bytes };
+const unlimited: Vt.PlainLimits = .{
+    .max_rows = Vt.plain_max_rows,
+    .max_bytes = Vt.plain_max_bytes,
+};
 
 fn expectSamePlain(x: Vt.PlainText, y: Vt.PlainText) !void {
     try std.testing.expectEqual(x.cols, y.cols);
@@ -19,7 +22,11 @@ fn exportAll(vt: Vt) !Vt.PlainExport {
 test "plain: unicode and wide cells round trip with fresh reset state" {
     var src = try Vt.init(a, .{ .cols = 10, .rows = 3, .scrollback_lines = 100 });
     defer src.deinit();
-    try src.feed("\x1b[31mold\x1b[0m\r\n界e\xcc\x81\tx\r\n\x1b[1;4mbold\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\\r\n12345678界\r\nlast");
+    try src.feed(
+        "\x1b[31mold\x1b[0m\r\n界e\xcc\x81\tx\r\n" ++
+            "\x1b[1;4mbold\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\\r\n" ++
+            "12345678界\r\nlast",
+    );
     const out = try exportAll(src);
     defer out.deinit(a);
     try std.testing.expectEqual(@as(usize, 3), out.text.screen.len);
@@ -30,12 +37,15 @@ test "plain: unicode and wide cells round trip with fresh reset state" {
     try std.testing.expectEqualStrings("12345678界", out.text.screen[1]);
     try std.testing.expectEqualStrings("last      ", out.text.screen[2]);
 
-    var dst = try Vt.fromPlain(a, out.text, .{ .scrollback_lines = 100 });
+    var dst = (try Vt.fromPlainReport(a, out.text, .{ .scrollback_lines = 100 })).vt;
     defer dst.deinit();
     const again = try exportAll(dst);
     defer again.deinit(a);
     try expectSamePlain(out.text, again.text);
-    try std.testing.expectEqual(Vt.Rows{ .epoch = 1, .oldest = 0, .end = 5, .active = 2 }, dst.rows());
+    try std.testing.expectEqual(
+        Vt.Rows{ .epoch = 1, .oldest = 0, .end = 5, .active = 2 },
+        dst.rows(),
+    );
     try std.testing.expectEqual(Vt.Cursor{ .x = 0, .y = 0, .visible = true }, dst.cursor());
     const wide = try dst.readCell(a, 1, 3, 8);
     defer a.free(wide.text);
@@ -56,7 +66,11 @@ test "plain: unicode and wide cells round trip with fresh reset state" {
 }
 
 test "plain: short rows pad and the alternate screen is skipped" {
-    var dst = try Vt.fromPlain(a, .{ .cols = 4, .rows = 2, .history = &.{"old"}, .screen = &.{ "", "ab" } }, .{});
+    var dst = (try Vt.fromPlainReport(
+        a,
+        .{ .cols = 4, .rows = 2, .history = &.{"old"}, .screen = &.{ "", "ab" } },
+        .{},
+    )).vt;
     defer dst.deinit();
     const out = try exportAll(dst);
     defer out.deinit(a);
@@ -107,9 +121,18 @@ test "plain: export budgets drop oldest history and omit oversized screens" {
     defer by_bytes.deinit(a);
     try std.testing.expectEqual(@as(usize, 2), by_bytes.text.history.len);
     try std.testing.expectEqualStrings("r07 ", by_bytes.text.history[0]);
-    try std.testing.expectEqual(@as(?Vt.PlainExport, null), try src.exportPlain(a, .{ .max_rows = 1, .max_bytes = 1000 }));
-    try std.testing.expectEqual(@as(?Vt.PlainExport, null), try src.exportPlain(a, .{ .max_rows = 1000, .max_bytes = 7 }));
-    try std.testing.expectEqual(@as(?Vt.PlainExport, null), try src.exportPlain(a, .{ .max_rows = 0, .max_bytes = 0 }));
+    try std.testing.expectEqual(
+        @as(?Vt.PlainExport, null),
+        try src.exportPlain(a, .{ .max_rows = 1, .max_bytes = 1000 }),
+    );
+    try std.testing.expectEqual(
+        @as(?Vt.PlainExport, null),
+        try src.exportPlain(a, .{ .max_rows = 1000, .max_bytes = 7 }),
+    );
+    try std.testing.expectEqual(
+        @as(?Vt.PlainExport, null),
+        try src.exportPlain(a, .{ .max_rows = 0, .max_bytes = 0 }),
+    );
     const screen_only = (try src.exportPlain(a, .{ .max_rows = 2, .max_bytes = 8 })).?;
     defer screen_only.deinit(a);
     try std.testing.expectEqual(@as(usize, 0), screen_only.text.history.len);
@@ -122,25 +145,101 @@ test "plain: hydration rejects controls, escapes and bounds" {
         "\xc3",        "\xed\xa0\x80",     "\x00",
     };
     for (bad_rows) |row| {
-        try std.testing.expectError(error.InvalidValue, Vt.fromPlain(a, .{ .cols = 20, .rows = 1, .history = &.{}, .screen = &.{row} }, .{}));
-        try std.testing.expectError(error.InvalidValue, Vt.fromPlain(a, .{ .cols = 20, .rows = 1, .history = &.{row}, .screen = &.{"ok"} }, .{}));
+        try std.testing.expectError(
+            error.InvalidValue,
+            Vt.fromPlainReport(
+                a,
+                .{ .cols = 20, .rows = 1, .history = &.{}, .screen = &.{row} },
+                .{},
+            ),
+        );
+        try std.testing.expectError(
+            error.InvalidValue,
+            Vt.fromPlainReport(
+                a,
+                .{ .cols = 20, .rows = 1, .history = &.{row}, .screen = &.{"ok"} },
+                .{},
+            ),
+        );
     }
     const one: []const []const u8 = &.{"x"};
     // Shape and dimension bounds.
-    try std.testing.expectError(error.InvalidValue, Vt.fromPlain(a, .{ .cols = 0, .rows = 1, .history = &.{}, .screen = one }, .{}));
-    try std.testing.expectError(error.InvalidValue, Vt.fromPlain(a, .{ .cols = 4, .rows = 0, .history = &.{}, .screen = &.{} }, .{}));
-    try std.testing.expectError(error.InvalidValue, Vt.fromPlain(a, .{ .cols = 4, .rows = 2, .history = &.{}, .screen = one }, .{}));
+    try std.testing.expectError(
+        error.InvalidValue,
+        Vt.fromPlainReport(a, .{ .cols = 0, .rows = 1, .history = &.{}, .screen = one }, .{}),
+    );
+    try std.testing.expectError(
+        error.InvalidValue,
+        Vt.fromPlainReport(a, .{ .cols = 4, .rows = 0, .history = &.{}, .screen = &.{} }, .{}),
+    );
+    try std.testing.expectError(
+        error.InvalidValue,
+        Vt.fromPlainReport(a, .{ .cols = 4, .rows = 2, .history = &.{}, .screen = one }, .{}),
+    );
     // Width: too many cells, a wide cell past the edge, a leading combining mark.
-    try std.testing.expectError(error.InvalidValue, Vt.fromPlain(a, .{ .cols = 4, .rows = 1, .history = &.{}, .screen = &.{"abcde"} }, .{}));
-    try std.testing.expectError(error.InvalidValue, Vt.fromPlain(a, .{ .cols = 4, .rows = 1, .history = &.{}, .screen = &.{"abc界"} }, .{}));
-    try std.testing.expectError(error.InvalidValue, Vt.fromPlain(a, .{ .cols = 4, .rows = 1, .history = &.{ "ok", "abcde" }, .screen = one }, .{}));
-    try std.testing.expectError(error.InvalidValue, Vt.fromPlain(a, .{ .cols = 4, .rows = 1, .history = &.{}, .screen = &.{"\xcc\x81a"} }, .{}));
+    try std.testing.expectError(
+        error.InvalidValue,
+        Vt.fromPlainReport(
+            a,
+            .{ .cols = 4, .rows = 1, .history = &.{}, .screen = &.{"abcde"} },
+            .{},
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidValue,
+        Vt.fromPlainReport(
+            a,
+            .{ .cols = 4, .rows = 1, .history = &.{}, .screen = &.{"abc界"} },
+            .{},
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidValue,
+        Vt.fromPlainReport(
+            a,
+            .{ .cols = 4, .rows = 1, .history = &.{ "ok", "abcde" }, .screen = one },
+            .{},
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidValue,
+        Vt.fromPlainReport(
+            a,
+            .{ .cols = 4, .rows = 1, .history = &.{}, .screen = &.{"\xcc\x81a"} },
+            .{},
+        ),
+    );
     // Row, byte and scrollback bounds.
     const hist: []const []const u8 = &.{ "a", "b", "c" };
-    try std.testing.expectError(error.InvalidValue, Vt.fromPlain(a, .{ .cols = 4, .rows = 1, .history = hist, .screen = one }, .{ .max_rows = 3 }));
-    try std.testing.expectError(error.InvalidValue, Vt.fromPlain(a, .{ .cols = 4, .rows = 1, .history = hist, .screen = one }, .{ .max_bytes = 3 }));
-    try std.testing.expectError(error.InvalidValue, Vt.fromPlain(a, .{ .cols = 4, .rows = 1, .history = hist, .screen = one }, .{ .scrollback_lines = 2 }));
-    var ok = try Vt.fromPlain(a, .{ .cols = 4, .rows = 1, .history = hist, .screen = one }, .{ .max_rows = 4, .max_bytes = 4, .scrollback_lines = 3 });
+    try std.testing.expectError(
+        error.InvalidValue,
+        Vt.fromPlainReport(
+            a,
+            .{ .cols = 4, .rows = 1, .history = hist, .screen = one },
+            .{ .max_rows = 3 },
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidValue,
+        Vt.fromPlainReport(
+            a,
+            .{ .cols = 4, .rows = 1, .history = hist, .screen = one },
+            .{ .max_bytes = 3 },
+        ),
+    );
+    try std.testing.expectError(
+        error.InvalidValue,
+        Vt.fromPlainReport(
+            a,
+            .{ .cols = 4, .rows = 1, .history = hist, .screen = one },
+            .{ .scrollback_lines = 2 },
+        ),
+    );
+    var ok = (try Vt.fromPlainReport(
+        a,
+        .{ .cols = 4, .rows = 1, .history = hist, .screen = one },
+        .{ .max_rows = 4, .max_bytes = 4, .scrollback_lines = 3 },
+    )).vt;
     ok.deinit();
 }
 
@@ -168,10 +267,20 @@ test "plain: hydration has no callback, query or OSC side effects" {
         }
     };
     var state: State = .{};
-    const callbacks: Vt.Callbacks = .{ .context = &state, .write_pty = State.replyCb, .program_status = State.statusCb, .semantic_prompt = State.promptCb, .bell = State.bellCb };
+    const callbacks: Vt.Callbacks = .{
+        .context = &state,
+        .write_pty = State.replyCb,
+        .program_status = State.statusCb,
+        .semantic_prompt = State.promptCb,
+        .bell = State.bellCb,
+    };
     // Escape-looking text without ESC stays literal.
     const rows: []const []const u8 = &.{ "]7501;state=working", "]133;D;7 [6n [c" };
-    var vt = try Vt.fromPlain(a, .{ .cols = 24, .rows = 1, .history = rows[0..1], .screen = rows[1..] }, .{ .callbacks = callbacks });
+    var vt = (try Vt.fromPlainReport(
+        a,
+        .{ .cols = 24, .rows = 1, .history = rows[0..1], .screen = rows[1..] },
+        .{ .callbacks = callbacks },
+    )).vt;
     defer vt.deinit();
     try std.testing.expectEqual(State{}, state);
     const out = try exportAll(vt);
@@ -179,7 +288,14 @@ test "plain: hydration has no callback, query or OSC side effects" {
     try std.testing.expectEqualStrings("]7501;state=working     ", out.text.history[0]);
     try std.testing.expectEqualStrings("]133;D;7 [6n [c         ", out.text.screen[0]);
     // A failed hydration does not fire callbacks either.
-    try std.testing.expectError(error.InvalidValue, Vt.fromPlain(a, .{ .cols = 4, .rows = 1, .history = &.{}, .screen = &.{"\x1b[6n"} }, .{ .callbacks = callbacks }));
+    try std.testing.expectError(
+        error.InvalidValue,
+        Vt.fromPlainReport(
+            a,
+            .{ .cols = 4, .rows = 1, .history = &.{}, .screen = &.{"\x1b[6n"} },
+            .{ .callbacks = callbacks },
+        ),
+    );
     try std.testing.expectEqual(State{}, state);
     // Callbacks are live for new PTY output afterwards.
     try vt.feed("\x1b]7501;state=working\x07\x1b]133;D;7\x07\x1b[6n\x07");
@@ -190,8 +306,13 @@ test "plain: hydration has no callback, query or OSC side effects" {
 }
 
 fn hydrateAndExport(allocator: std.mem.Allocator) !void {
-    const text: Vt.PlainText = .{ .cols = 6, .rows = 2, .history = &.{ "h界1", "he\xcc\x81" }, .screen = &.{ "screen", "x" } };
-    var vt = try Vt.fromPlain(allocator, text, .{});
+    const text: Vt.PlainText = .{
+        .cols = 6,
+        .rows = 2,
+        .history = &.{ "h界1", "he\xcc\x81" },
+        .screen = &.{ "screen", "x" },
+    };
+    var vt = (try Vt.fromPlainReport(allocator, text, .{})).vt;
     defer vt.deinit();
     const out = (try vt.exportPlain(allocator, unlimited)).?;
     out.deinit(allocator);
@@ -205,8 +326,16 @@ fn hydrated(lines: usize) !Vt {
     defer a.free(history);
     const bufs = try a.alloc([16]u8, lines);
     defer a.free(bufs);
-    for (history, bufs, 0..) |*row, *buf, i| row.* = try std.fmt.bufPrint(buf, "hist {d:0>5} 界", .{i});
-    return Vt.fromPlain(a, .{ .cols = 20, .rows = 4, .history = history, .screen = &.{ "top", "", "mid", "bottom" } }, .{ .scrollback_lines = 20_000 });
+    for (history, bufs, 0..) |*row, *buf, i| row.* = try std.fmt.bufPrint(
+        buf,
+        "hist {d:0>5} 界",
+        .{i},
+    );
+    return (try Vt.fromPlainReport(
+        a,
+        .{ .cols = 20, .rows = 4, .history = history, .screen = &.{ "top", "", "mid", "bottom" } },
+        .{ .scrollback_lines = 20_000 },
+    )).vt;
 }
 
 test "plain: fresh stream snapshot and history backfill after hydration" {
@@ -253,8 +382,28 @@ test "plain: vt replay after hydration reproduces history and screen" {
 
 fn expectNoControls(row: []const u8) !void {
     var it = (try std.unicode.Utf8View.init(row)).iterator();
-    while (it.nextCodepoint()) |cp| try std.testing.expect(!(cp < 0x20 or (cp >= 0x7f and cp <= 0x9f)));
+    while (it.nextCodepoint()) |cp| try std.testing.expect(
+        !(cp < 0x20 or (cp >= 0x7f and cp <= 0x9f)),
+    );
 }
+/// What a hostile pane may write, for the random tests that read every cell or
+/// hydrate every export: text, clusters and their parts, C1 and invalid
+/// UTF-8, cursor moves, edits, scrolling, charsets and both screens.
+const hostile_atoms = [_][]const u8{
+    // Text, clusters and their parts: marks, ZWJ, selectors, emoji, flag halves.
+    "a",            "a",            "a",                " ",                "1",
+    "\x7f",         "\x7f",         "\t",               "\xcc\x81",         "\xe2\x80\x8d",
+    "\xef\xb8\x8f", "\xef\xb8\x8e", "\xf0\x9f\x91\xa9", "\xf0\x9f\x87\xba", "\xf0\x9f\x87\xb8",
+    // Wide, Hangul jamo, private use, C1 and invalid UTF-8.
+    "\xe7\x95\x8c", "\xe2\x8c\x9a", "\xe1\x84\x80",     "\xe1\x85\xa1",     "\xe1\x86\xa8",
+    "\xee\x80\x80", "\xc2\x9b",     "\xc2\x85",         "\xff",             "\xed\xa0\x80",
+    // Modes, charsets, moves, edits, scrolling and both screens.
+    "\x1b[?2027h",  "\x1b[?2027l",  "\x1b[?7l",         "\x1b[?7h",         "\x1b(0",
+    "\x1b(B",       "\x1b[D",       "\x1b[C",           "\x1b[8C",          "\x1b[H",
+    "\r",           "\n",           "\x08",             "\x1b[3b",          "\x1b[K",
+    "\x1b[1P",      "\x1b[2@",      "\x1b[S",           "\x1b[T",           "\x1b[3;7r",
+    "\x1b[r",       "\x1b[?1049h",  "\x1b[?1049l",      "\x1bc",
+};
 /// Pane output, however hostile, must export on both paths with no controls.
 fn expectExports(vt: Vt) !Vt.PlainExport {
     const r = vt.rows();
@@ -280,7 +429,7 @@ test "plain: a DEL in a cell exports as a space and hydrates" {
     try std.testing.expectEqualStrings("del      ", out.text.history[0]);
     try std.testing.expectEqualStrings("a b      ", out.text.screen[0]);
     try std.testing.expectEqualStrings("  !      ", out.text.screen[1]);
-    var dst = try Vt.fromPlain(a, out.text, .{ .scrollback_lines = 20 });
+    var dst = (try Vt.fromPlainReport(a, out.text, .{ .scrollback_lines = 20 })).vt;
     defer dst.deinit();
     const again = try exportAll(dst);
     defer again.deinit(a);
@@ -297,8 +446,14 @@ test "plain: untrusted bytes in cells export and hydrate" {
         .{ .bytes = "\x00\x01\x07\x0e\x0f\x1c\x1fx", .row = "x        " }, // C0 run, not stored
         .{ .bytes = "\xc2\x80\xc2\x85\xc2\x9b\xc2\x9fx", .row = "x        " }, // C1 as UTF-8
         .{ .bytes = "\x90a\x9cx", .row = "\xef\xbf\xbda\xef\xbf\xbdx     " }, // C1 as raw bytes
-        .{ .bytes = "\xed\xa0\x80x", .row = "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbdx     " }, // a surrogate
-        .{ .bytes = "\xf4\x90\x80\x80x", .row = "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbdx    " }, // past U+10FFFF
+        .{
+            .bytes = "\xed\xa0\x80x",
+            .row = "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbdx     ",
+        }, // a surrogate
+        .{
+            .bytes = "\xf4\x90\x80\x80x",
+            .row = "\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbdx    ",
+        }, // past U+10FFFF
         .{ .bytes = "\xff\xfex", .row = "\xef\xbf\xbd\xef\xbf\xbdx      " },
         .{ .bytes = "\xee\x80\x80x", .row = "\xee\x80\x80x       " }, // private use
         .{ .bytes = "\xf4\x8f\xbf\xbfx", .row = "\xf4\x8f\xbf\xbfx       " },
@@ -312,29 +467,8 @@ test "plain: untrusted bytes in cells export and hydrate" {
         const out = try expectExports(vt);
         defer out.deinit(a);
         try std.testing.expectEqualStrings(case.row, out.text.screen[0]);
-        var dst = try Vt.fromPlain(a, out.text, .{});
+        var dst = (try Vt.fromPlainReport(a, out.text, .{})).vt;
         defer dst.deinit();
-    }
-}
-
-test "plain: random hostile output always exports" {
-    var prng = std.Random.DefaultPrng.init(45);
-    const random = prng.random();
-    const atoms = [_][]const u8{ "\x7f", "a", " ", "\xcc\x81", "\xe2\x80\x8d", "\xef\xb8\x8f", "\xef\xb8\x8e", "\xf0\x9f\x91\xa9", "\xf0\x9f\x87\xba", "\xe7\x95\x8c", "\xe2\x8c\x9a", "\xc2\x9b", "\xc2\x85", "\xff", "\xed\xa0\x80", "\xee\x80\x80", "\xe1\x84\x80", "\xe1\x85\xa1", "\x1b[?2027h", "\x1b[?2027l", "\x1b[D", "\x1b[C", "\x1b[3b", "\r", "\n", "\t", "\x08", "\x1b[H", "\x1b[K", "\x1b[1P", "\x1b[2@", "\x1b(0", "\x1b(B", "\x1b[?7l", "\x1b[?7h", "\x1b[?1049h", "\x1b[?1049l", "\x1b[S", "\x1b[T", "\x1b[3;7r", "\x1b[r", "\x1bc" };
-    for (0..400) |_| {
-        var vt = try Vt.init(a, .{ .cols = 3 + random.uintLessThan(u16, 10), .rows = 3, .scrollback_lines = 50 });
-        defer vt.deinit();
-        for (0..random.uintLessThan(usize, 60)) |_| try vt.feed(atoms[random.uintLessThan(usize, atoms.len)]);
-        // The active screen may be the alternate one, which exportRows reads
-        // and exportPlain skips, so these are checked apart.
-        const r = vt.rows();
-        const all = try vt.exportRows(a, r.epoch, r.oldest, r.end);
-        defer a.free(all);
-        var rows = std.mem.splitScalar(u8, all[0 .. all.len - 1], '\n');
-        while (rows.next()) |row| try expectNoControls(row);
-        const out = try exportAll(vt);
-        defer out.deinit(a);
-        for (out.lines) |line| try expectNoControls(line);
     }
 }
 
@@ -364,25 +498,9 @@ fn expectCellsMatchExport(vt: Vt) !void {
     }
 }
 
-test "cells: a DEL reads as a space that keeps its column" {
-    var vt = try Vt.init(a, .{ .cols = 9, .rows = 2 });
-    defer vt.deinit();
-    try vt.feed("a\x7fb");
-    const r = vt.rows();
-    const owned = try vt.readCell(a, r.epoch, r.active, 1);
-    defer a.free(owned.text);
-    try std.testing.expectEqualStrings(" ", owned.text);
-    try std.testing.expectEqual(@as(u8, 1), owned.width);
-    var buf: Vt.CellBuffer = undefined;
-    const borrowed = (try vt.readCellBuf(&buf, r.epoch, r.active, 1)).?;
-    try std.testing.expectEqualStrings(" ", borrowed.text);
-    try std.testing.expectEqual(@as(u8, 1), borrowed.width);
-    const next = (try vt.readCellBuf(&buf, r.epoch, r.active, 2)).?;
-    try std.testing.expectEqualStrings("b", next.text);
-}
-
 test "cells: a DEL under a grapheme too long for readCellBuf" {
-    const marks = "\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81";
+    const marks = "\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81" ++
+        "\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81\xcc\x81";
     var vt = try Vt.init(a, .{ .cols = 4, .rows = 1 });
     defer vt.deinit();
     try vt.feed("\x7f" ++ marks);
@@ -420,11 +538,16 @@ test "cells: untrusted bytes read as they export" {
 test "cells: random hostile output always reads" {
     var prng = std.Random.DefaultPrng.init(51);
     const random = prng.random();
-    const atoms = [_][]const u8{ "\x7f", "\x7f", "a", " ", "\xcc\x81", "\xe2\x80\x8d", "\xef\xb8\x8f", "\xef\xb8\x8e", "\xf0\x9f\x91\xa9", "\xf0\x9f\x87\xba", "\xe7\x95\x8c", "\xc2\x9b", "\xc2\x85", "\xff", "\xed\xa0\x80", "\xee\x80\x80", "\x1b[?2027h", "\x1b[?2027l", "\x1b[D", "\x1b[C", "\x1b[3b", "\r", "\n", "\t", "\x08", "\x1b[H", "\x1b[K", "\x1b[1P", "\x1b[2@", "\x1b(0", "\x1b(B", "\x1b[?7l", "\x1b[?7h", "\x1b[?1049h", "\x1b[?1049l", "\x1bc" };
     for (0..400) |_| {
-        var vt = try Vt.init(a, .{ .cols = 3 + random.uintLessThan(u16, 10), .rows = 3, .scrollback_lines = 50 });
+        var vt = try Vt.init(a, .{
+            .cols = 3 + random.uintLessThan(u16, 10),
+            .rows = 3,
+            .scrollback_lines = 50,
+        });
         defer vt.deinit();
-        for (0..random.uintLessThan(usize, 60)) |_| try vt.feed(atoms[random.uintLessThan(usize, atoms.len)]);
+        for (0..random.uintLessThan(usize, 60)) |_| try vt.feed(
+            hostile_atoms[random.uintLessThan(usize, hostile_atoms.len)],
+        );
         try expectCellsMatchExport(vt);
     }
 }
@@ -510,7 +633,8 @@ test "plain: export equals cell-by-cell rows across cell kinds" {
         "\xe2\x80\x8d\r\n", // a lone ZWJ, attached to nothing
         // Rows wider or narrower than the codepoint widths say.
         "\x1b[?2027h\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x92\xbb\x1b[?2027l\r\n",
-        "\x1b[?2027h\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x92\xbb\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x92\xbbab\x1b[?2027l\r\n",
+        "\x1b[?2027h\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x92\xbb" ++
+            "\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x92\xbbab\x1b[?2027l\r\n",
         "\x1b[?2027h\xf0\x9f\x87\xba\xf0\x9f\x87\xb8\x1b[?2027l\r\n", // a flag
         "\x1b[?2027h\xe2\x8c\x9a\xef\xb8\x8e\x1b[?2027l\r\n", // VS15 narrows a wide base
         "\x1b[?2027h#\xef\xb8\x8f\xe2\x83\xa3\x1b[?2027l\r\n", // keycap
@@ -645,9 +769,34 @@ test "plain: a spacer head in a run keeps the rows after it apart" {
 test "plain: export equals cell-by-cell rows on random runs of similar rows" {
     var prng = std.Random.DefaultPrng.init(57);
     const random = prng.random();
-    const atoms = [_][]const u8{ "\x7f", "a", " ", "\xc3\xa9", "\xcc\x81", "\xe2\x80\x8d", "\xef\xb8\x8f", "\xef\xb8\x8e", "1", "\xf0\x9f\x91\xa9", "\xf0\x9f\x87\xba", "\xe7\x95\x8c", "\xe2\x94\x80", "\x1b[?2027h", "\x1b[?2027l", "\x1b[C", "\x1b[3C", "\x1b[41m\x1b[K\x1b[0m", "\x1b[1P", "\x1b[2@" };
+    const atoms = [_][]const u8{
+        "\x7f",
+        "a",
+        " ",
+        "\xc3\xa9",
+        "\xcc\x81",
+        "\xe2\x80\x8d",
+        "\xef\xb8\x8f",
+        "\xef\xb8\x8e",
+        "1",
+        "\xf0\x9f\x91\xa9",
+        "\xf0\x9f\x87\xba",
+        "\xe7\x95\x8c",
+        "\xe2\x94\x80",
+        "\x1b[?2027h",
+        "\x1b[?2027l",
+        "\x1b[C",
+        "\x1b[3C",
+        "\x1b[41m\x1b[K\x1b[0m",
+        "\x1b[1P",
+        "\x1b[2@",
+    };
     for (0..1500) |_| {
-        var vt = try Vt.init(a, .{ .cols = 1 + random.uintLessThan(u16, 24), .rows = 3, .scrollback_lines = 60 });
+        var vt = try Vt.init(a, .{
+            .cols = 1 + random.uintLessThan(u16, 24),
+            .rows = 3,
+            .scrollback_lines = 60,
+        });
         defer vt.deinit();
         for (0..random.uintLessThan(usize, 12)) |_| {
             var row: [8][]const u8 = undefined;
@@ -656,7 +805,9 @@ test "plain: export equals cell-by-cell rows on random runs of similar rows" {
             for (0..1 + random.uintLessThan(usize, 6)) |_| {
                 for (row[0..len]) |atom| try vt.feed(atom);
                 // Now and then, one atom more makes a row that nearly matches.
-                if (random.uintLessThan(u8, 4) == 0) try vt.feed(atoms[random.uintLessThan(usize, atoms.len)]);
+                if (random.uintLessThan(u8, 4) == 0) try vt.feed(
+                    atoms[random.uintLessThan(usize, atoms.len)],
+                );
                 try vt.feed("\r\n");
             }
         }
@@ -672,7 +823,18 @@ test "plain: export equals cell-by-cell rows across chunks and budgets" {
     defer vt.deinit();
     var prng = std.Random.DefaultPrng.init(24);
     const random = prng.random();
-    const pieces = [_][]const u8{ "plain words", "界", "e\xcc\x81", " ", "\x1b[5C", "\x1b[41m\x1b[K\x1b[0m", "\t", "\x1b[31mred\x1b[0m", "0123456789012345678901234567890123456789012", "a\x7fb" };
+    const pieces = [_][]const u8{
+        "plain words",
+        "界",
+        "e\xcc\x81",
+        " ",
+        "\x1b[5C",
+        "\x1b[41m\x1b[K\x1b[0m",
+        "\t",
+        "\x1b[31mred\x1b[0m",
+        "0123456789012345678901234567890123456789012",
+        "a\x7fb",
+    };
     for (0..6000) |_| {
         const roll = random.uintLessThan(u8, 100);
         if (roll < 2) {
@@ -684,7 +846,9 @@ test "plain: export equals cell-by-cell rows across chunks and budgets" {
             try vt.feed("\r\n");
             continue;
         }
-        for (0..random.uintLessThan(usize, 4)) |_| try vt.feed(pieces[random.uintLessThan(usize, pieces.len)]);
+        for (0..random.uintLessThan(usize, 4)) |_| try vt.feed(
+            pieces[random.uintLessThan(usize, pieces.len)],
+        );
         try vt.feed("\r\n");
     }
     try std.testing.expect(vt.rows().active - vt.rows().oldest > 1024);
@@ -693,7 +857,10 @@ test "plain: export equals cell-by-cell rows across chunks and budgets" {
     try expectExportMatchesCells(vt, .{ .max_rows = 1500, .max_bytes = Vt.plain_max_bytes });
     try expectExportMatchesCells(vt, .{ .max_rows = 1500 + 1024, .max_bytes = Vt.plain_max_bytes });
     try expectExportMatchesCells(vt, .{ .max_rows = 1500 + 1500, .max_bytes = Vt.plain_max_bytes });
-    try expectExportMatchesCells(vt, .{ .max_rows = Vt.plain_max_rows, .max_bytes = 2 * 1500 * 40 + 7 });
+    try expectExportMatchesCells(vt, .{
+        .max_rows = Vt.plain_max_rows,
+        .max_bytes = 2 * 1500 * 40 + 7,
+    });
     // The primary screen under an alternate screen exports the same rows.
     const before = try exportAll(vt);
     defer before.deinit(a);
@@ -708,11 +875,61 @@ test "plain: export equals cell-by-cell rows on random non-ASCII output" {
     const random = prng.random();
     // Everything that moves text between cells, but no alternate screen:
     // `exportRows` reads the active screen and `exportPlain` the primary one.
-    const atoms = [_][]const u8{ "\x7f", "a", "a", " ", " ", "\xcc\x81", "\xe2\x80\x8d", "\xef\xb8\x8f", "\xef\xb8\x8e", "\xf0\x9f\x91\xa9", "\xf0\x9f\x87\xba", "\xe7\x95\x8c", "\xe7\x95\x8c", "\xe2\x8c\x9a", "\xe2\x94\x80", "\xc2\x85", "\xff", "\xe1\x84\x80", "\xe1\x85\xa1", "\x1b[?2027h", "\x1b[?2027l", "\x1b[D", "\x1b[C", "\x1b[3C", "\x1b[3b", "\r\n", "\r\n", "\t", "\x08", "\x1b[H", "\x1b[K", "\x1b[1K", "\x1b[2X", "\x1b[1P", "\x1b[2@", "\x1b(0q", "\x1b(B", "\x1b[?7l", "\x1b[?7h", "\x1b[S", "\x1b[T", "\x1b[41m", "\x1b[0m" };
+    const atoms = [_][]const u8{
+        "\x7f",
+        "a",
+        "a",
+        " ",
+        " ",
+        "\xcc\x81",
+        "\xe2\x80\x8d",
+        "\xef\xb8\x8f",
+        "\xef\xb8\x8e",
+        "\xf0\x9f\x91\xa9",
+        "\xf0\x9f\x87\xba",
+        "\xe7\x95\x8c",
+        "\xe7\x95\x8c",
+        "\xe2\x8c\x9a",
+        "\xe2\x94\x80",
+        "\xc2\x85",
+        "\xff",
+        "\xe1\x84\x80",
+        "\xe1\x85\xa1",
+        "\x1b[?2027h",
+        "\x1b[?2027l",
+        "\x1b[D",
+        "\x1b[C",
+        "\x1b[3C",
+        "\x1b[3b",
+        "\r\n",
+        "\r\n",
+        "\t",
+        "\x08",
+        "\x1b[H",
+        "\x1b[K",
+        "\x1b[1K",
+        "\x1b[2X",
+        "\x1b[1P",
+        "\x1b[2@",
+        "\x1b(0q",
+        "\x1b(B",
+        "\x1b[?7l",
+        "\x1b[?7h",
+        "\x1b[S",
+        "\x1b[T",
+        "\x1b[41m",
+        "\x1b[0m",
+    };
     for (0..1500) |_| {
-        var vt = try Vt.init(a, .{ .cols = 1 + random.uintLessThan(u16, 24), .rows = 3, .scrollback_lines = 50 });
+        var vt = try Vt.init(a, .{
+            .cols = 1 + random.uintLessThan(u16, 24),
+            .rows = 3,
+            .scrollback_lines = 50,
+        });
         defer vt.deinit();
-        for (0..random.uintLessThan(usize, 120)) |_| try vt.feed(atoms[random.uintLessThan(usize, atoms.len)]);
+        for (0..random.uintLessThan(usize, 120)) |_| try vt.feed(
+            atoms[random.uintLessThan(usize, atoms.len)],
+        );
         try expectExportMatchesCells(vt, unlimited);
         // Rows change width when reflowed, including wide cells at the margin.
         try vt.resize(1 + random.uintLessThan(u16, 24), 3);
@@ -728,7 +945,7 @@ test "plain: export equals cell-by-cell rows on random non-ASCII output" {
 fn expectRoundTrips(vt: Vt, exact: bool) !void {
     const out = try exportAll(vt);
     defer out.deinit(a);
-    var dst = try Vt.fromPlain(a, out.text, .{});
+    var dst = (try Vt.fromPlainReport(a, out.text, .{})).vt;
     defer dst.deinit();
     const again = try exportAll(dst);
     defer again.deinit(a);
@@ -744,7 +961,7 @@ fn expectRoundTrips(vt: Vt, exact: bool) !void {
             try std.testing.expect(std.mem.startsWith(u8, got, want[0..@min(first, want.len)]));
         }
     }
-    var third = try Vt.fromPlain(a, again.text, .{});
+    var third = (try Vt.fromPlainReport(a, again.text, .{})).vt;
     third.deinit();
 }
 
@@ -770,11 +987,16 @@ test "plain: last-column marks and mode 2027 widths hydrate" {
 test "plain: every export of random hostile output hydrates" {
     var prng = std.Random.DefaultPrng.init(50);
     const random = prng.random();
-    const atoms = [_][]const u8{ "a", "a", "a", " ", "\xcc\x81", "\xe2\x80\x8d", "\xef\xb8\x8f", "\xef\xb8\x8e", "\xf0\x9f\x91\xa9", "\xf0\x9f\x87\xba", "\xf0\x9f\x87\xb8", "\xe7\x95\x8c", "\xe2\x8c\x9a", "\xe1\x84\x80", "\xe1\x85\xa1", "\xe1\x86\xa8", "1", "\x7f", "\xee\x80\x80", "\x1b[?2027h", "\x1b[?2027l", "\x1b[D", "\x1b[C", "\x1b[8C", "\x1b[3b", "\r", "\n", "\x08", "\x1b[H", "\x1b[K", "\x1b[1P", "\x1b[2@", "\x1b[?7l", "\x1b[?7h", "\x1b[?1049h", "\x1b[?1049l", "\x1bc" };
     for (0..6000) |_| {
-        var vt = try Vt.init(a, .{ .cols = 3 + random.uintLessThan(u16, 10), .rows = 3, .scrollback_lines = 50 });
+        var vt = try Vt.init(a, .{
+            .cols = 3 + random.uintLessThan(u16, 10),
+            .rows = 3,
+            .scrollback_lines = 50,
+        });
         defer vt.deinit();
-        for (0..random.uintLessThan(usize, 60)) |_| try vt.feed(atoms[random.uintLessThan(usize, atoms.len)]);
+        for (0..random.uintLessThan(usize, 60)) |_| try vt.feed(
+            hostile_atoms[random.uintLessThan(usize, hostile_atoms.len)],
+        );
         // Mode 2027 is on by default, and text from it is not exact: marks
         // and regional indicators written apart can read as one cluster.
         try expectRoundTrips(vt, false);
@@ -791,7 +1013,7 @@ test "plain: a last-column row at the bottom of a screen with history hydrates" 
     defer out.deinit(a);
     try std.testing.expect(out.text.history.len >= 2);
     try std.testing.expectEqualStrings("ccccccccc\xe2\x80\x8d", out.text.screen[2]);
-    var dst = try Vt.fromPlain(a, out.text, .{});
+    var dst = (try Vt.fromPlainReport(a, out.text, .{})).vt;
     defer dst.deinit();
     const again = try exportAll(dst);
     defer again.deinit(a);
@@ -807,8 +1029,12 @@ test "plain: a last-column row at the bottom of a screen with history hydrates" 
 test "plain: rows no pane could export stay rejected" {
     // Flags that cannot fit under either layout of mode 2027 (9 cells at least
     // each way in 5 columns).
-    const flags = "\xf0\x9f\x87\xba\xf0\x9f\x87\xb8\xf0\x9f\x87\xba\xf0\x9f\x87\xb8\xf0\x9f\x87\xba\xf0\x9f\x87\xb8\xf0\x9f\x87\xba\xf0\x9f\x87\xb8\xf0\x9f\x87\xba\xf0\x9f\x87\xb8";
-    try std.testing.expectError(error.InvalidValue, Vt.fromPlain(a, .{ .cols = 5, .rows = 1, .history = &.{}, .screen = &.{flags} }, .{}));
+    const flags = "\xf0\x9f\x87\xba\xf0\x9f\x87\xb8\xf0\x9f\x87\xba\xf0\x9f\x87\xb8\xf0\x9f\x87\xba\xf0\x9f\x87\xb8" ++
+        "\xf0\x9f\x87\xba\xf0\x9f\x87\xb8\xf0\x9f\x87\xba\xf0\x9f\x87\xb8";
+    try std.testing.expectError(
+        error.InvalidValue,
+        Vt.fromPlainReport(a, .{ .cols = 5, .rows = 1, .history = &.{}, .screen = &.{flags} }, .{}),
+    );
 }
 
 test "plain: the cut of a mixed-mode row is reported and bounded by cols" {
@@ -816,7 +1042,11 @@ test "plain: the cut of a mixed-mode row is reported and bounded by cols" {
     // switched mode 2027 midway: no single mode reads it back, and with 2027
     // on it is exactly 7 cells wide.
     const row = "\xf0\x9f\x87\xba\xf0\x9f\x87\xb8\xe1\x85\xa1\xf0\x9f\x91\xa9   ";
-    const ok = try Vt.fromPlainReport(a, .{ .cols = 7, .rows = 1, .history = &.{}, .screen = &.{row} }, .{});
+    const ok = try Vt.fromPlainReport(
+        a,
+        .{ .cols = 7, .rows = 1, .history = &.{}, .screen = &.{row} },
+        .{},
+    );
     var vt = ok.vt;
     defer vt.deinit();
     try std.testing.expectEqual(@as(usize, 1), ok.cut_rows);
@@ -824,16 +1054,34 @@ test "plain: the cut of a mixed-mode row is reported and bounded by cols" {
     defer out.deinit(a);
     try std.testing.expect(std.mem.startsWith(u8, out.text.screen[0], "\xf0\x9f\x87\xba"));
     // The same text in history and on the screen counts twice.
-    var two = try Vt.fromPlainReport(a, .{ .cols = 7, .rows = 1, .history = &.{row}, .screen = &.{row} }, .{});
+    var two = try Vt.fromPlainReport(
+        a,
+        .{ .cols = 7, .rows = 1, .history = &.{row}, .screen = &.{row} },
+        .{},
+    );
     defer two.vt.deinit();
     try std.testing.expectEqual(@as(usize, 2), two.cut_rows);
-    // Exact text reports no cut, and fromPlain still returns just the Vt.
-    var plain = try Vt.fromPlainReport(a, .{ .cols = 7, .rows = 1, .history = &.{}, .screen = &.{"abc"} }, .{});
+    // Exact text reports no cut.
+    var plain = try Vt.fromPlainReport(
+        a,
+        .{ .cols = 7, .rows = 1, .history = &.{}, .screen = &.{"abc"} },
+        .{},
+    );
     defer plain.vt.deinit();
     try std.testing.expectEqual(@as(usize, 0), plain.cut_rows);
-    var same = try Vt.fromPlain(a, .{ .cols = 7, .rows = 1, .history = &.{}, .screen = &.{row} }, .{});
-    same.deinit();
+    var same = try Vt.fromPlainReport(
+        a,
+        .{ .cols = 7, .rows = 1, .history = &.{}, .screen = &.{row} },
+        .{},
+    );
+    same.vt.deinit();
     // One cell narrower or two, the 2027-on layout no longer fits: rejected.
-    try std.testing.expectError(error.InvalidValue, Vt.fromPlain(a, .{ .cols = 6, .rows = 1, .history = &.{}, .screen = &.{row} }, .{}));
-    try std.testing.expectError(error.InvalidValue, Vt.fromPlain(a, .{ .cols = 5, .rows = 1, .history = &.{}, .screen = &.{row} }, .{}));
+    try std.testing.expectError(
+        error.InvalidValue,
+        Vt.fromPlainReport(a, .{ .cols = 6, .rows = 1, .history = &.{}, .screen = &.{row} }, .{}),
+    );
+    try std.testing.expectError(
+        error.InvalidValue,
+        Vt.fromPlainReport(a, .{ .cols = 5, .rows = 1, .history = &.{}, .screen = &.{row} }, .{}),
+    );
 }

@@ -13,12 +13,14 @@ pub fn pressed(key: Key) bool {
 }
 
 fn noCommandMods(key: Key) bool {
-    return !key.mods.ctrl and !key.mods.alt and !key.mods.super and !key.mods.hyper and !key.mods.meta;
+    return !key.mods.ctrl and !key.mods.alt and !key.mods.super and !key.mods.hyper and
+        !key.mods.meta;
 }
 
 /// A named key (arrows, enter, tab, …) with no modifiers.
 pub fn named(key: Key, name: NamedKey) bool {
-    return pressed(key) and key.codepoint == @backingInt(name) and noCommandMods(key) and !key.mods.shift;
+    return pressed(key) and key.codepoint == @backingInt(name) and noCommandMods(key) and
+        !key.mods.shift;
 }
 
 /// A named key with any modifiers.
@@ -87,7 +89,14 @@ pub const FocusRing = struct {
 };
 
 pub fn testKey(cp: u21, mods: Input.Modifiers) Key {
-    return .{ .codepoint = cp, .text = null, .shifted = null, .base_layout = null, .mods = mods, .action = .press };
+    return .{
+        .codepoint = cp,
+        .text = null,
+        .shifted = null,
+        .base_layout = null,
+        .mods = mods,
+        .action = .press,
+    };
 }
 
 pub fn testNamed(name: NamedKey) Key {
@@ -117,8 +126,15 @@ test "focus ring cycles with tab and shift-tab" {
 
 test "focus ring focuses the clicked region" {
     var ring: FocusRing = .{ .count = 2 };
-    const regions = [_]Region{ .{ .width = 10, .height = 5 }, .{ .x = 10, .width = 10, .height = 5 } };
-    try std.testing.expectEqual(@as(?usize, 1), ring.handleMouse(testMouse(12, 3, .left), &regions));
+    const regions = [_]Region{ .{ .width = 10, .height = 5 }, .{
+        .x = 10,
+        .width = 10,
+        .height = 5,
+    } };
+    try std.testing.expectEqual(
+        @as(?usize, 1),
+        ring.handleMouse(testMouse(12, 3, .left), &regions),
+    );
     try std.testing.expect(ring.is(1));
     try std.testing.expect(ring.handleMouse(testMouse(12, 3, .wheel_up), &regions) == null);
     var release = testMouse(2, 2, .left);

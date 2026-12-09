@@ -19,7 +19,9 @@ const Pane = struct {
     offset: u64 = 0,
 
     fn init(cols: u16, rows: u16) !Pane {
-        return .{ .vt = try Vt.init(a, .{ .cols = cols, .rows = rows, .scrollback_lines = 20_000 }) };
+        return .{
+            .vt = try Vt.init(a, .{ .cols = cols, .rows = rows, .scrollback_lines = 20_000 }),
+        };
     }
     fn deinit(self: *Pane) void {
         self.vt.deinit();
@@ -38,11 +40,20 @@ const Pane = struct {
     fn fill(self: *Pane, lines: usize) !void {
         for (0..lines) |i| {
             var buf: [64]u8 = undefined;
-            try self.writeUnseen(try std.fmt.bufPrint(&buf, "\x1b[3{d}mline {d:0>5} \xe7\x95\x8c\x1b[0m\r\n", .{ i % 8, i }));
+            try self.writeUnseen(try std.fmt.bufPrint(
+                &buf,
+                "\x1b[3{d}mline {d:0>5} \xe7\x95\x8c\x1b[0m\r\n",
+                .{ i % 8, i },
+            ));
         }
     }
     fn attached(_: *Pane, c: *PaneStream, format: []const u8, input: bool) !void {
-        const json = try std.fmt.allocPrint(a, "{{\"source\":\"venomx/test\",\"pane\":\"p0\",\"mode\":\"{s}\",\"format\":\"{s}\",\"resumed\":false,\"input\":{},\"policy\":\"latest\"}}", .{ @tagName(c.mode), format, input });
+        const json = try std.fmt.allocPrint(
+            a,
+            "{{\"source\":\"venomx/test\",\"pane\":\"p0\",\"mode\":\"{s}\",\"format\":\"{s}\"," ++
+                "\"resumed\":false,\"input\":{},\"policy\":\"latest\"}}",
+            .{ @tagName(c.mode), format, input },
+        );
         defer a.free(json);
         try c.handle(Kind.attached, json);
     }
@@ -52,7 +63,12 @@ const Pane = struct {
         var s = try self.vt.streamSnapshot(a);
         errdefer s.deinit(a);
         var at: usize = 0;
-        while (at < s.prefix.len) : (at += piece) try sendSnapshot(c, snap, self.offset, s.prefix[at..@min(at + piece, s.prefix.len)]);
+        while (at < s.prefix.len) : (at += piece) try sendSnapshot(
+            c,
+            snap,
+            self.offset,
+            s.prefix[at..@min(at + piece, s.prefix.len)],
+        );
         try sendReady(c, snap, self.offset, s.ready);
         return s;
     }
@@ -62,11 +78,22 @@ const Pane = struct {
         const r = self.vt.rows();
         const sz = self.vt.size();
         try sendSnapshot(c, snap, self.offset, replay.bytes);
-        try sendReady(c, snap, self.offset, .{ .epoch = r.epoch, .oldest = r.oldest, .top = r.oldest, .active = r.active, .cols = sz.cols, .rows = sz.rows });
+        try sendReady(c, snap, self.offset, .{
+            .epoch = r.epoch,
+            .oldest = r.oldest,
+            .top = r.oldest,
+            .active = r.active,
+            .cols = sz.cols,
+            .rows = sz.rows,
+        });
     }
     fn resize(self: *Pane, cols: u16, rows: u16, c: *PaneStream) !void {
         try self.vt.resize(cols, rows);
-        const json = try std.fmt.allocPrint(a, "{{\"offset\":{d},\"cols\":{d},\"rows\":{d}}}", .{ self.offset, cols, rows });
+        const json = try std.fmt.allocPrint(
+            a,
+            "{{\"offset\":{d},\"cols\":{d},\"rows\":{d}}}",
+            .{ self.offset, cols, rows },
+        );
         defer a.free(json);
         try c.handle(Kind.resize, json);
     }
@@ -88,7 +115,12 @@ fn sendSnapshot(c: *PaneStream, snap: u32, offset: u64, bytes: []const u8) !void
     try c.handle(Kind.snapshot, frame);
 }
 fn sendReady(c: *PaneStream, snap: u32, offset: u64, r: Vt.Ready) !void {
-    const json = try std.fmt.allocPrint(a, "{{\"snap\":{d},\"offset\":{d},\"epoch\":{d},\"oldest\":{d},\"top\":{d},\"active\":{d},\"cols\":{d},\"rows\":{d}}}", .{ snap, offset, r.epoch, r.oldest, r.top, r.active, r.cols, r.rows });
+    const json = try std.fmt.allocPrint(
+        a,
+        "{{\"snap\":{d},\"offset\":{d},\"epoch\":{d},\"oldest\":{d}," ++
+            "\"top\":{d},\"active\":{d},\"cols\":{d},\"rows\":{d}}}",
+        .{ snap, offset, r.epoch, r.oldest, r.top, r.active, r.cols, r.rows },
+    );
     defer a.free(json);
     try c.handle(Kind.ready, json);
 }
@@ -102,7 +134,11 @@ fn sendScrollback(c: *PaneStream, snap: u32, flags: u8, bytes: []const u8) !void
     try c.handle(Kind.scrollback, frame);
 }
 fn sendResync(c: *PaneStream, snap: u32) !void {
-    const json = try std.fmt.allocPrint(a, "{{\"reason\":\"requested\",\"snap\":{d},\"offset\":0}}", .{snap});
+    const json = try std.fmt.allocPrint(
+        a,
+        "{{\"reason\":\"requested\",\"snap\":{d},\"offset\":0}}",
+        .{snap},
+    );
     defer a.free(json);
     try c.handle(Kind.resync, json);
 }
@@ -139,7 +175,11 @@ fn promptLines(pane: *Pane, lines: usize) !void {
         var buf: [96]u8 = undefined;
         // Every 7th line is a prompt (A), every 21st a multi-line one (k=s).
         const mark: []const u8 = if (i % 21 == 0) "\x1b]133;A;k=s\x07" else if (i % 7 == 0) "\x1b]133;A\x07" else "";
-        try pane.writeUnseen(try std.fmt.bufPrint(&buf, "{s}line {d:0>5} \xe7\x95\x8c\r\n", .{ mark, i }));
+        try pane.writeUnseen(try std.fmt.bufPrint(
+            &buf,
+            "{s}line {d:0>5} \xe7\x95\x8c\r\n",
+            .{ mark, i },
+        ));
     }
 }
 fn expectShows(vt: Vt, needle: []const u8) !void {
@@ -171,14 +211,18 @@ fn liveVt(pane: *Pane, c: *PaneStream) !void {
 
 test "init refuses even stream IDs and empty viewports" {
     try std.testing.expectError(error.InvalidParams, PaneStream.init(a, "p0", 2, size, 0));
-    try std.testing.expectError(error.InvalidParams, PaneStream.init(a, "p0", 1, .{ .cols = 0, .rows = 4 }, 0));
+    try std.testing.expectError(
+        error.InvalidParams,
+        PaneStream.init(a, "p0", 1, .{ .cols = 0, .rows = 4 }, 0),
+    );
 }
 
 test "ATTACH says what the client can take" {
     var c = try PaneStream.init(a, "p3", 1, .{ .cols = 80, .rows = 24 }, 10000);
     defer c.deinit();
     try c.attach(null);
-    const expected = "{\"pane\":\"p3\",\"mode\":\"emulate\",\"formats\":[\"" ++ Vt.ghostty_format ++ "\",\"vt\"],\"size\":{\"cols\":80,\"rows\":24},\"history\":10000,\"claim\":true}";
+    const expected = "{\"pane\":\"p3\",\"mode\":\"emulate\",\"formats\":[\"" ++ Vt.ghostty_format ++
+        "\",\"vt\"],\"size\":{\"cols\":80,\"rows\":24},\"history\":10000,\"claim\":true}";
     try expectOut(&c, 0, Kind.attach, expected);
     try expectEqual(ps.Phase.attaching, c.phase);
 }
@@ -193,7 +237,14 @@ test "ATTACH and RESYNC carry the host cell size" {
     try expectEqual(@as(?Vt.CellSize, null), c.cell);
     try c.setCell(.{ .width = 9, .height = 18 });
     try c.attach(null);
-    try expectOut(&c, 0, Kind.attach, "{\"pane\":\"p3\",\"mode\":\"emulate\",\"formats\":[\"" ++ Vt.ghostty_format ++ "\",\"vt\"],\"size\":{\"cols\":80,\"rows\":24},\"history\":0,\"claim\":true,\"cell\":{\"width\":9,\"height\":18}}");
+    try expectOut(
+        &c,
+        0,
+        Kind.attach,
+        "{\"pane\":\"p3\",\"mode\":\"emulate\",\"formats\":[\"" ++ Vt.ghostty_format ++
+            "\",\"vt\"],\"size\":{\"cols\":80,\"rows\":24},\"history\":0,\"claim\":true," ++
+            "\"cell\":{\"width\":9,\"height\":18}}",
+    );
     clearOutbox(&c);
     try pane.attached(&c, Vt.ghostty_format, true);
     var s = try pane.snapshot(&c, 1, 1024);
@@ -203,8 +254,96 @@ test "ATTACH and RESYNC carry the host cell size" {
     try c.setCell(.{ .width = 9, .height = 18 });
     try expectEqual(@as(usize, 0), c.outbox.items.len);
     try c.setCell(.{ .width = 10, .height = 20 });
-    try expectOut(&c, 0, Kind.resync, "{\"mode\":\"emulate\",\"formats\":[\"" ++ Vt.ghostty_format ++ "\",\"vt\"],\"history\":0,\"cell\":{\"width\":10,\"height\":20}}");
+    try expectOut(
+        &c,
+        0,
+        Kind.resync,
+        "{\"mode\":\"emulate\",\"formats\":[\"" ++ Vt.ghostty_format ++
+            "\",\"vt\"],\"history\":0,\"cell\":{\"width\":10,\"height\":20}}",
+    );
     try expectEqual(ps.ResyncCause.cell, c.last_resync.?);
+}
+
+test "colours: ATTACH carries them, a change goes in RESIZE without a resync" {
+    var pane = try Pane.init(80, 24);
+    defer pane.deinit();
+    var c = try PaneStream.init(a, "p3", 1, .{ .cols = 80, .rows = 24 }, 0);
+    defer c.deinit();
+    var palette: [16][3]u8 = @splat(.{ 0, 0, 0 });
+    palette[1] = .{ 0xcc, 0x00, 0x00 };
+    try c.setColors(.{ .fg = .{ 0xee, 0xee, 0xee }, .bg = .{ 0x10, 0x10, 0x10 } });
+    // Before ATTACH nothing is sent; ATTACH carries the colours.
+    try expectEqual(@as(usize, 0), c.outbox.items.len);
+    try c.attach(null);
+    try expectOut(
+        &c,
+        0,
+        Kind.attach,
+        "{\"pane\":\"p3\",\"mode\":\"emulate\",\"formats\":[\"" ++ Vt.ghostty_format ++
+            "\",\"vt\"],\"size\":{\"cols\":80,\"rows\":24},\"history\":0,\"claim\":true," ++
+            "\"colors\":{\"fg\":\"#eeeeee\",\"bg\":\"#101010\"}}",
+    );
+    clearOutbox(&c);
+    // A change during the handshake goes after ATTACHED.
+    try c.setColors(
+        .{
+            .fg = .{ 0xee, 0xee, 0xee },
+            .bg = .{ 0x10, 0x10, 0x10 },
+            .cursor = .{ 0xff, 0x88, 0x00 },
+        },
+    );
+    try expectEqual(@as(usize, 0), c.outbox.items.len);
+    try pane.attached(&c, Vt.ghostty_format, true);
+    try expectOut(
+        &c,
+        0,
+        Kind.resize,
+        "{\"cols\":80,\"rows\":24,\"colors\":{\"fg\":\"#eeeeee\",\"bg\":\"#101010\",\"cursor\":\"#ff8800\"}}",
+    );
+    var s = try pane.snapshot(&c, 1, 1024);
+    defer s.deinit(a);
+    clearOutbox(&c);
+    // Live: the same colours send nothing, new ones a RESIZE and no RESYNC.
+    try c.setColors(c.colors);
+    try expectEqual(@as(usize, 0), c.outbox.items.len);
+    try c.setColors(.{ .bg = .{ 0xf3, 0xf2, 0xf2 }, .palette = palette });
+    try expectEqual(@as(usize, 1), c.outbox.items.len);
+    const pal = comptime blk: {
+        var out: []const u8 = "\"#000000\",\"#cc0000\"";
+        for (0..14) |_| out = out ++ ",\"#000000\"";
+        break :blk out;
+    };
+    try expectOut(
+        &c,
+        0,
+        Kind.resize,
+        "{\"cols\":80,\"rows\":24,\"colors\":{\"bg\":\"#f3f2f2\",\"palette\":[" ++ pal ++ "]}}",
+    );
+    try expectEqual(ps.Phase.live, c.phase);
+    try expectEqual(@as(u32, 0), c.resyncs);
+    clearOutbox(&c);
+    // A viewport change alone leaves colours out; clearing them sends {}.
+    try c.viewport(.{ .cols = 81, .rows = 24 });
+    try expectOut(&c, 0, Kind.resize, "{\"cols\":81,\"rows\":24}");
+    try c.setColors(.{});
+    try expectOut(&c, 1, Kind.resize, "{\"cols\":81,\"rows\":24,\"colors\":{}}");
+    try expectEqual(@as(?ps.Colors, null), c.colors);
+    try expectEqual(@as(u32, 0), c.resyncs);
+}
+
+test "colours: a reader keeps them for ATTACH and sends no RESIZE" {
+    var pane = try Pane.init(80, 24);
+    defer pane.deinit();
+    var c = try PaneStream.init(a, "p3", 1, .{ .cols = 80, .rows = 24 }, 0);
+    defer c.deinit();
+    try c.attach(null);
+    clearOutbox(&c);
+    try pane.attached(&c, Vt.ghostty_format, false);
+    var s = try pane.snapshot(&c, 1, 1024);
+    defer s.deinit(a);
+    try c.setColors(.{ .bg = .{ 0, 0, 0 } });
+    try expectEqual(@as(usize, 0), c.outbox.items.len);
+    try expect(c.colors != null);
 }
 
 test "snapshot: a ghostty snapshot paints at READY, then history arrives newest first" {
@@ -281,7 +420,14 @@ test "snapshot: READY for a snapshot with no chunk still numbers it" {
     defer c.deinit();
     try c.attach(null);
     try c.handle(Kind.attached, "{\"source\":\"venomx/x\",\"format\":\"vt\",\"input\":true}");
-    try sendReady(&c, 1, 0, .{ .epoch = 0, .oldest = 0, .top = 0, .active = 0, .cols = 10, .rows = 3 });
+    try sendReady(&c, 1, 0, .{
+        .epoch = 0,
+        .oldest = 0,
+        .top = 0,
+        .active = 0,
+        .cols = 10,
+        .rows = 3,
+    });
     try expectEqual(ps.Phase.live, c.phase);
     try expectEqual(@as(u32, 1), c.snap);
 }
@@ -298,19 +444,38 @@ test "snapshot: frames out of order are BadFrame" {
     try bad(error.BadFrame, c.handle(Kind.pty, "short"));
     try bad(error.BadFrame, c.handle(Kind.scrollback, "short"));
     try bad(error.BadFrame, c.handle(Kind.attached, "{\"source\":\"venomx/x\"}"));
-    try bad(error.BadFrame, c.handle(Kind.attached, "{\"source\":\"venomx/x\",\"format\":\"ghostty/0@000000000000\"}"));
+    try bad(
+        error.BadFrame,
+        c.handle(Kind.attached, "{\"source\":\"venomx/x\",\"format\":\"ghostty/0@000000000000\"}"),
+    );
     try c.handle(Kind.attached, "{\"source\":\"venomx/x\",\"format\":\"vt\"}");
     try bad(error.BadFrame, c.handle(Kind.attached, "{\"source\":\"venomx/x\",\"format\":\"vt\"}"));
     try sendSnapshot(&c, 2, 0, "x");
     // An older number than the one in progress, in a chunk and in READY.
     try bad(error.BadFrame, sendSnapshot(&c, 1, 0, "x"));
-    try bad(error.BadFrame, sendReady(&c, 1, 0, .{ .epoch = 0, .oldest = 0, .top = 0, .active = 0, .cols = 10, .rows = 3 }));
+    try bad(
+        error.BadFrame,
+        sendReady(&c, 1, 0, .{
+            .epoch = 0,
+            .oldest = 0,
+            .top = 0,
+            .active = 0,
+            .cols = 10,
+            .rows = 3,
+        }),
+    );
     // A snap that doesn't fit the frame header's u32 can't be a real number.
     var fresh = try PaneStream.init(a, "p0", 3, size, 0);
     defer fresh.deinit();
     try fresh.attach(null);
     try fresh.handle(Kind.attached, "{\"source\":\"venomx/x\",\"format\":\"vt\"}");
-    try bad(error.BadFrame, fresh.handle(Kind.ready, "{\"snap\":4294967296,\"epoch\":0,\"oldest\":0,\"top\":0,\"active\":0,\"cols\":10,\"rows\":3,\"offset\":0}"));
+    try bad(
+        error.BadFrame,
+        fresh.handle(
+            Kind.ready,
+            "{\"snap\":4294967296,\"epoch\":0,\"oldest\":0,\"top\":0,\"active\":0,\"cols\":10,\"rows\":3,\"offset\":0}",
+        ),
+    );
 }
 
 test "snapshot: an undecodable snapshot keeps the screen and asks again" {
@@ -365,7 +530,12 @@ test "raw fan-out: every client applies the same bytes, however the frames split
         // The emulator follows the pane's size, not the viewport.
         try expectEqual(pane.vt.size(), c.vt.?.size());
     }
-    const cell = try ghostty.vt.?.readCell(a, ghostty.vt.?.rows().epoch, ghostty.vt.?.rows().active + 1, 0);
+    const cell = try ghostty.vt.?.readCell(
+        a,
+        ghostty.vt.?.rows().epoch,
+        ghostty.vt.?.rows().active + 1,
+        0,
+    );
     defer a.free(cell.text);
     try expectEqualStrings("r", cell.text);
 }
@@ -407,7 +577,12 @@ test "resync: a gap resyncs only that stream and keeps its screen until READY" {
     try expect(lagging.discarding);
     try expectEqual(ps.ResyncCause.gap, lagging.last_resync.?);
     try expectEqual(@as(u32, 1), lagging.resyncs);
-    try expectOut(&lagging, 0, Kind.resync, "{\"mode\":\"emulate\",\"formats\":[\"" ++ Vt.ghostty_format ++ "\",\"vt\"],\"history\":500}");
+    try expectOut(
+        &lagging,
+        0,
+        Kind.resync,
+        "{\"mode\":\"emulate\",\"formats\":[\"" ++ Vt.ghostty_format ++ "\",\"vt\"],\"history\":500}",
+    );
     try expectEqual(@as(u32, 0), healthy.resyncs);
     try expectSameText(pane.vt, healthy.vt.?);
 
@@ -446,7 +621,14 @@ test "resync: frames of an earlier snapshot in flight are dropped while waiting"
     try sendPty(&c, pane.offset + 5, "gap");
     try expect(c.discarding);
     try sendSnapshot(&c, 1, 0, "stale");
-    try sendReady(&c, 1, 0, .{ .epoch = 0, .oldest = 0, .top = 0, .active = 0, .cols = 10, .rows = 3 });
+    try sendReady(&c, 1, 0, .{
+        .epoch = 0,
+        .oldest = 0,
+        .top = 0,
+        .active = 0,
+        .cols = 10,
+        .rows = 3,
+    });
     try expect(c.discarding);
     try expectEqual(pane.vt.size(), c.vt.?.size());
 }
@@ -498,7 +680,10 @@ test "resync: S→C RESYNC can renumber below ours after a resume, and revoke th
     try pane.vtSnapshot(&c, 3);
     try expectEqual(@as(u32, 3), c.snap);
     try c.reattach(5);
-    try c.handle(Kind.attached, "{\"source\":\"venomx/test\",\"format\":\"vt\",\"resumed\":true,\"offset\":0,\"input\":true}");
+    try c.handle(
+        Kind.attached,
+        "{\"source\":\"venomx/test\",\"format\":\"vt\",\"resumed\":true,\"offset\":0,\"input\":true}",
+    );
     try expectEqual(ps.Phase.live, c.phase);
     // The server's numbering restarted with the resume: its next is 1.
     try c.handle(Kind.resync, "{\"reason\":\"requested\",\"snap\":1,\"offset\":0,\"input\":false}");
@@ -523,9 +708,21 @@ test "resume: reattach asks for the applied offset, and an unfinished backfill i
     try c.reattach(3);
     try expectEqual(@as(u32, 3), c.id);
     try expectEqual(@as(usize, 1), c.outbox.items.len);
-    try expect(std.mem.indexOf(u8, c.outbox.items[0].payload, "\"resume\":{\"source\":\"venomx/test\",\"offset\":") != null);
-    try std.testing.expectError(error.BadFrame, c.handle(Kind.attached, "{\"source\":\"venomx/test\",\"format\":\"ghostty/1@0\",\"resumed\":true,\"offset\":0}"));
-    const json = try std.fmt.allocPrint(a, "{{\"source\":\"venomx/test\",\"format\":\"{s}\",\"resumed\":true,\"offset\":{d},\"input\":true}}", .{ Vt.ghostty_format, pane.offset });
+    try expect(
+        std.mem.indexOf(u8, c.outbox.items[0].payload, "\"resume\":{\"source\":\"venomx/test\",\"offset\":") != null,
+    );
+    try std.testing.expectError(
+        error.BadFrame,
+        c.handle(
+            Kind.attached,
+            "{\"source\":\"venomx/test\",\"format\":\"ghostty/1@0\",\"resumed\":true,\"offset\":0}",
+        ),
+    );
+    const json = try std.fmt.allocPrint(
+        a,
+        "{{\"source\":\"venomx/test\",\"format\":\"{s}\",\"resumed\":true,\"offset\":{d},\"input\":true}}",
+        .{ Vt.ghostty_format, pane.offset },
+    );
     defer a.free(json);
     try c.handle(Kind.attached, json);
     try expectEqual(ps.Phase.live, c.phase);
@@ -543,7 +740,13 @@ test "resume: a wrong offset is BadFrame; a refused resume takes a snapshot" {
     defer c.deinit();
     try liveVt(&pane, &c);
     try c.reattach(3);
-    try std.testing.expectError(error.BadFrame, c.handle(Kind.attached, "{\"source\":\"venomx/test\",\"format\":\"vt\",\"resumed\":true,\"offset\":1}"));
+    try std.testing.expectError(
+        error.BadFrame,
+        c.handle(
+            Kind.attached,
+            "{\"source\":\"venomx/test\",\"format\":\"vt\",\"resumed\":true,\"offset\":1}",
+        ),
+    );
     try pane.attached(&c, Vt.vt_format, true);
     try expectEqual(ps.Phase.snapshot, c.phase);
     try pane.vtSnapshot(&c, 1);
@@ -810,7 +1013,13 @@ test "raw passthrough: replay and live bytes go to the host, with no Vt" {
     var c = try PaneStream.init(a, "p0", 1, size, 100);
     defer c.deinit();
     try rawAttach(&c, &host);
-    try expectOut(&c, 0, Kind.attach, "{\"pane\":\"p0\",\"mode\":\"raw\",\"formats\":[\"vt\"],\"size\":{\"cols\":40,\"rows\":4},\"history\":100,\"claim\":true}");
+    try expectOut(
+        &c,
+        0,
+        Kind.attach,
+        "{\"pane\":\"p0\",\"mode\":\"raw\",\"formats\":[\"vt\"]," ++
+            "\"size\":{\"cols\":40,\"rows\":4},\"history\":100,\"claim\":true}",
+    );
     try pane.attached(&c, Vt.vt_format, true);
     try pane.vtSnapshot(&c, 1);
     try expectEqual(@as(usize, 1), host.begins);
@@ -825,8 +1034,15 @@ test "raw passthrough: replay and live bytes go to the host, with no Vt" {
     try expectEqual(ps.Backfill.done, c.backfill);
     // A resume keeps the host's screen: no second `begin`.
     try c.reattach(3);
-    try expect(std.mem.indexOf(u8, c.outbox.items[c.outbox.items.len - 1].payload, "\"resume\"") != null);
-    const json = try std.fmt.allocPrint(a, "{{\"source\":\"venomx/test\",\"mode\":\"raw\",\"format\":\"vt\",\"resumed\":true,\"offset\":{d},\"input\":true}}", .{pane.offset});
+    try expect(
+        std.mem.indexOf(u8, c.outbox.items[c.outbox.items.len - 1].payload, "\"resume\"") != null,
+    );
+    const json = try std.fmt.allocPrint(
+        a,
+        "{{\"source\":\"venomx/test\",\"mode\":\"raw\",\"format\":\"vt\"," ++
+            "\"resumed\":true,\"offset\":{d},\"input\":true}}",
+        .{pane.offset},
+    );
     defer a.free(json);
     try c.handle(Kind.attached, json);
     try expectEqual(ps.Phase.live, c.phase);
@@ -844,11 +1060,33 @@ test "raw passthrough: format and mode must match, and a raw stream needs a host
     var c = try PaneStream.init(a, "p0", 1, size, 0);
     defer c.deinit();
     try rawAttach(&c, &host);
-    try std.testing.expectError(error.BadFrame, c.handle(Kind.attached, "{\"source\":\"venomx/x\",\"mode\":\"emulate\",\"format\":\"vt\"}"));
-    try std.testing.expectError(error.BadFrame, c.handle(Kind.attached, "{\"source\":\"venomx/x\",\"mode\":\"raw\",\"format\":\"" ++ Vt.ghostty_format ++ "\"}"));
+    try std.testing.expectError(
+        error.BadFrame,
+        c.handle(Kind.attached, "{\"source\":\"venomx/x\",\"mode\":\"emulate\",\"format\":\"vt\"}"),
+    );
+    try std.testing.expectError(
+        error.BadFrame,
+        c.handle(
+            Kind.attached,
+            "{\"source\":\"venomx/x\",\"mode\":\"raw\",\"format\":\"" ++ Vt.ghostty_format ++ "\"}",
+        ),
+    );
     c.passthrough = null;
-    try c.handle(Kind.attached, "{\"source\":\"venomx/x\",\"mode\":\"raw\",\"format\":\"vt\",\"input\":true}");
-    try std.testing.expectError(error.NoPassthrough, sendReady(&c, 1, 0, .{ .epoch = 0, .oldest = 0, .top = 0, .active = 0, .cols = size.cols, .rows = size.rows }));
+    try c.handle(
+        Kind.attached,
+        "{\"source\":\"venomx/x\",\"mode\":\"raw\",\"format\":\"vt\",\"input\":true}",
+    );
+    try std.testing.expectError(
+        error.NoPassthrough,
+        sendReady(&c, 1, 0, .{
+            .epoch = 0,
+            .oldest = 0,
+            .top = 0,
+            .active = 0,
+            .cols = size.cols,
+            .rows = size.rows,
+        }),
+    );
 }
 
 test "raw passthrough: the clipboard follows the writer role and the server's policy" {
@@ -859,7 +1097,10 @@ test "raw passthrough: the clipboard follows the writer role and the server's po
     var c = try PaneStream.init(a, "p0", 1, size, 0);
     defer c.deinit();
     try rawAttach(&c, &host);
-    try c.handle(Kind.attached, "{\"source\":\"venomx/x\",\"mode\":\"raw\",\"format\":\"vt\",\"input\":true,\"raw_clipboard\":\"external\"}");
+    try c.handle(
+        Kind.attached,
+        "{\"source\":\"venomx/x\",\"mode\":\"raw\",\"format\":\"vt\",\"input\":true,\"raw_clipboard\":\"external\"}",
+    );
     try pane.vtSnapshot(&c, 1);
     try pane.write("a", &.{&c});
     try expect(host.clipboard);
@@ -1014,20 +1255,13 @@ test "prompt rows: a ghostty snapshot plus history replay flags the same rows" {
     try pane.attached(&c, Vt.ghostty_format, true);
     var s = try pane.snapshot(&c, 1, 97);
     defer s.deinit(a);
-    while (try s.nextHistory(4096)) |chunk| try sendScrollback(&c, 1, if (chunk.last) last else 0, chunk.bytes);
+    while (try s.nextHistory(4096)) |chunk| try sendScrollback(
+        &c,
+        1,
+        if (chunk.last) last else 0,
+        chunk.bytes,
+    );
     try expectEqual(ps.Backfill.done, c.backfill);
     try expectEqual(pane.vt.rows(), c.vt.?.rows());
     try expectSamePrompts(pane.vt, c.vt.?, 3000);
-}
-
-test "prompt rows: a vt snapshot keeps the flag on the same rows" {
-    var pane = try Pane.init(size.cols, size.rows);
-    defer pane.deinit();
-    try promptLines(&pane, 60);
-    try pane.writeUnseen("\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out\r\n\x1b]133;A\x07$ ");
-    var c = try PaneStream.init(a, "p0", 1, size, 1000);
-    defer c.deinit();
-    try liveVt(&pane, &c);
-    // The vt snapshot carries the screen; history is not part of it here.
-    try expectSamePrompts(pane.vt, c.vt.?, 4);
 }

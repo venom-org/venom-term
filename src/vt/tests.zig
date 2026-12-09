@@ -1,6 +1,10 @@
+//! Vt behaviour tests through the public API: feed, cells, snapshots,
+//! restore, callbacks and query replies.
 const std = @import("std");
-const Vt = @import("vt.zig").Vt;
-const Color = @import("vt.zig").Color;
+const Vt = @import("root.zig").Vt;
+const Color = @import("root.zig").Color;
+const Error = @import("root.zig").Error;
+const Replies = @import("testing.zig").Replies;
 const a = std.testing.allocator;
 test "snapshot preserves styles unicode and unfinished CSI" {
     var vt = try Vt.init(a, .{ .cols = 12, .rows = 3 });
@@ -14,7 +18,12 @@ test "snapshot preserves styles unicode and unfinished CSI" {
     try restored.feed("2mOK");
     const before = try vt.exportRows(a, vt.rows().epoch, vt.rows().oldest, vt.rows().end);
     defer a.free(before);
-    const after = try restored.exportRows(a, restored.rows().epoch, restored.rows().oldest, restored.rows().end);
+    const after = try restored.exportRows(
+        a,
+        restored.rows().epoch,
+        restored.rows().oldest,
+        restored.rows().end,
+    );
     defer a.free(after);
     try std.testing.expectEqualStrings(before, after);
     const wide = try restored.readCell(a, restored.rows().epoch, restored.rows().active, 0);
@@ -64,7 +73,14 @@ test "OSC callbacks and query replies across fragmented feeds" {
         }
     };
     var state: State = .{};
-    var vt = try Vt.init(a, .{ .callbacks = .{ .context = &state, .write_pty = State.replyCb, .program_status = State.statusCb, .semantic_prompt = State.promptCb } });
+    var vt = try Vt.init(a, .{
+        .callbacks = .{
+            .context = &state,
+            .write_pty = State.replyCb,
+            .program_status = State.statusCb,
+            .semantic_prompt = State.promptCb,
+        },
+    });
     defer vt.deinit();
     for ("\x1b]7501;state=working\x07\x1b]133;D;7\x1b\\\x1b[6n") |byte| try vt.feed(&.{byte});
     try std.testing.expectEqual(@as(usize, 1), state.status);
@@ -100,11 +116,52 @@ test "bell fires once per BEL, never for an OSC or DCS terminator" {
     defer quiet.deinit();
     try quiet.feed("\x07");
 }
-test "restore metadata rows compression and alternate screen" {
+test "notification fires for OSC 9 and OSC 777, not for OSC 9;4 or a snapshot replay" {
+    const State = struct {
+        count: usize = 0,
+        title: [16]u8 = undefined,
+        title_len: usize = 0,
+        body: [16]u8 = undefined,
+        body_len: usize = 0,
+        fn cb(ctx: ?*anyopaque, n: Vt.Notification) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.count += 1;
+            @memcpy(self.title[0..n.title.len], n.title);
+            self.title_len = n.title.len;
+            @memcpy(self.body[0..n.body.len], n.body);
+            self.body_len = n.body.len;
+        }
+    };
+    var state: State = .{};
+    const callbacks: Vt.Callbacks = .{ .context = &state, .notification = State.cb };
+    var vt = try Vt.init(a, .{ .callbacks = callbacks });
+    defer vt.deinit();
+    try vt.feed("\x1b]9;hi\x07");
+    try std.testing.expectEqual(@as(usize, 1), state.count);
+    try std.testing.expectEqualStrings("", state.title[0..state.title_len]);
+    try std.testing.expectEqualStrings("hi", state.body[0..state.body_len]);
+    try vt.feed("\x1b]777;notify;t;b\x1b\\");
+    try std.testing.expectEqual(@as(usize, 2), state.count);
+    try std.testing.expectEqualStrings("t", state.title[0..state.title_len]);
+    try std.testing.expectEqualStrings("b", state.body[0..state.body_len]);
+    try vt.feed("\x1b]9;4;1;50\x07");
+    try std.testing.expectEqual(@as(usize, 2), state.count);
+    // Neither a restored snapshot nor a VT replay fires it again.
+    const snap = try vt.snapshot(a);
+    defer snap.deinit(a);
+    var restored = try Vt.restore(a, snap, callbacks);
+    defer restored.deinit();
+    const replay = try vt.vtSnapshot(a, .{ .history = 10 });
+    defer replay.deinit(a);
+    var replayed = try Vt.init(a, .{ .callbacks = callbacks });
+    defer replayed.deinit();
+    try replayed.feed(replay.bytes);
+    try std.testing.expectEqual(@as(usize, 2), state.count);
+}
+test "restore metadata rows and alternate screen" {
     var vt = try Vt.init(a, .{ .cols = 12, .rows = 3, .scrollback_lines = 10 });
     defer vt.deinit();
     for (0..1000) |_| try vt.feed("hello\r\n");
-    while (try vt.compress()) {}
     const bounds = vt.rows();
     const snap = try vt.snapshot(a);
     defer snap.deinit(a);
@@ -152,7 +209,11 @@ test "batched text preserves bytewise rows through large writes and erasure" {
         for ([_]usize{ 0, 5, 100 }) |scrollback| {
             var vt = try Vt.init(a, .{ .cols = cols, .rows = 3, .scrollback_lines = scrollback });
             defer vt.deinit();
-            var reference = try Vt.init(a, .{ .cols = cols, .rows = 3, .scrollback_lines = scrollback });
+            var reference = try Vt.init(a, .{
+                .cols = cols,
+                .rows = 3,
+                .scrollback_lines = scrollback,
+            });
             defer reference.deinit();
             // Both long wrapping text and explicit line breaks must preserve
             // absolute addresses while pruning many pages in a single feed.
@@ -165,7 +226,8 @@ test "batched text preserves bytewise rows through large writes and erasure" {
             // SGR-heavy rows: styles join the bounded run, so the run may
             // end on SGR, start with it, or hold no printable byte at all.
             const styled = comptime blk: {
-                const line = "\x1b[38;5;196m\x1b[1mab\x1b[0mcd\x1b[38:2::1:2:3mefghij\x1b[2m\x1b[0m\r\n\x1b[7m\x1b[0m\r\n";
+                const line = "\x1b[38;5;196m\x1b[1mab\x1b[0mcd\x1b[38:2::1:2:3mefghij\x1b[2m\x1b[0m\r\n" ++
+                    "\x1b[7m\x1b[0m\r\n";
                 var buf: [line.len * 40]u8 = undefined;
                 for (0..40) |i| @memcpy(buf[i * line.len ..][0..line.len], line);
                 break :blk buf;
@@ -192,7 +254,12 @@ test "batched text preserves bytewise rows through large writes and erasure" {
                 try std.testing.expectEqual(reference.rows(), bounds);
                 const actual = try vt.exportRows(a, bounds.epoch, bounds.oldest, bounds.end);
                 defer a.free(actual);
-                const expected = try reference.exportRows(a, bounds.epoch, bounds.oldest, bounds.end);
+                const expected = try reference.exportRows(
+                    a,
+                    bounds.epoch,
+                    bounds.oldest,
+                    bounds.end,
+                );
                 defer a.free(expected);
                 try std.testing.expectEqualStrings(expected, actual);
                 const replay = try vt.vtSnapshot(a, .{});
@@ -202,7 +269,10 @@ test "batched text preserves bytewise rows through large writes and erasure" {
                 try std.testing.expectEqual(expected_replay.unfinished, replay.unfinished);
                 try std.testing.expectEqualStrings(expected_replay.bytes, replay.bytes);
                 if (bounds.epoch != prior.epoch or bounds.oldest > prior.oldest)
-                    try std.testing.expectError(error.StaleRows, vt.exportRows(a, prior.epoch, prior.oldest, prior.oldest + 1));
+                    try std.testing.expectError(
+                        error.StaleRows,
+                        vt.exportRows(a, prior.epoch, prior.oldest, prior.oldest + 1),
+                    );
             }
         }
     }
@@ -265,41 +335,19 @@ test "CRLF batches match bytewise state at wraps, margins and one-row pruning" {
         }
     }
 }
-/// The previous `exportRows`, cell by cell through `readCell`.
-fn exportByCells(vt: Vt, epoch: u64, start: u64, end: u64) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(a);
-    errdefer out.deinit();
-    for (start..end) |row| {
-        for (0..vt.size().cols) |col| {
-            const cell = try vt.readCell(a, epoch, row, @intCast(col));
-            defer a.free(cell.text);
-            if (cell.width != 0) try out.writer.writeAll(cell.text);
-        }
-        try out.writer.writeByte('\n');
-    }
-    return out.toOwnedSlice();
-}
-test "exportRows matches cell-by-cell rendering" {
+test "exportRows: an empty range, a reversed one and stale rows" {
     var vt = try Vt.init(a, .{ .cols = 9, .rows = 4, .scrollback_lines = 100 });
     defer vt.deinit();
-    // Wide, combining, ZWJ emoji, a wide char that cannot fit at the end of
-    // a row (spacer head), a wrapped line, blank rows, tab and styles.
-    try vt.feed("界e\xcc\x81\xf0\x9f\x91\xa9\xe2\x80\x8d\xf0\x9f\x92\xbb\r\n12345678漢字\r\n\r\nlong wrapped line here\r\n\ta\x1b[31mred\x1b[0m\r\n");
-    for (0..12) |i| {
-        var buf: [16]u8 = undefined;
-        try vt.feed(try std.fmt.bufPrint(&buf, "h{d}\r\n", .{i}));
-    }
+    for (0..12) |_| try vt.feed("row\r\n");
     const r = vt.rows();
     try std.testing.expect(r.active > r.oldest);
-    const expected = try exportByCells(vt, r.epoch, r.oldest, r.end);
-    defer a.free(expected);
-    const actual = try vt.exportRows(a, r.epoch, r.oldest, r.end);
-    defer a.free(actual);
-    try std.testing.expectEqualStrings(expected, actual);
     const empty = try vt.exportRows(a, r.epoch, r.end, r.end);
     defer a.free(empty);
     try std.testing.expectEqual(@as(usize, 0), empty.len);
-    try std.testing.expectError(error.InvalidValue, vt.exportRows(a, r.epoch, r.active + 1, r.active));
+    try std.testing.expectError(
+        error.InvalidValue,
+        vt.exportRows(a, r.epoch, r.active + 1, r.active),
+    );
     try std.testing.expectError(error.StaleRows, vt.exportRows(a, r.epoch, r.oldest, r.end + 1));
     try std.testing.expectError(error.StaleRows, vt.exportRows(a, r.epoch + 1, r.oldest, r.end));
 }
@@ -309,7 +357,11 @@ test "screen reports the active screen" {
     try vt.feed("1\r\n2\r\n3\r\n4\r\n5");
     try std.testing.expectEqual(Vt.Screen.primary, vt.screen());
     try std.testing.expect(vt.rows().oldest < vt.rows().active);
-    inline for (.{ "\x1b[?1049h", "\x1b[?1047h", "\x1b[?47h" }, .{ "\x1b[?1049l", "\x1b[?1047l", "\x1b[?47l" }) |enter, leave| {
+    inline for (.{ "\x1b[?1049h", "\x1b[?1047h", "\x1b[?47h" }, .{
+        "\x1b[?1049l",
+        "\x1b[?1047l",
+        "\x1b[?47l",
+    }) |enter, leave| {
         const before = vt.rows().epoch;
         try vt.feed(enter);
         try std.testing.expectEqual(Vt.Screen.alternate, vt.screen());
@@ -331,7 +383,10 @@ test "rowPrompt flags OSC 133 A rows, scrollback included, and prev/next walk th
     try std.testing.expectEqual(@as(?u64, null), try vt.prevPromptRow(e, vt.rows().end));
     try std.testing.expectEqual(@as(?u64, null), try vt.nextPromptRow(e, vt.rows().oldest));
     // Prompts on absolute rows 1 and 4; row 5 is a continuation.
-    try vt.feed("\x1b]133;A\x07$ \x1b]133;B\x07one\r\n\x1b]133;C\x07out\r\nout\r\n\x1b]133;A\x07$ \x1b]133;B\x07two\r\n\x1b]133;C\x07\x1b]133;A;k=s\x07> more\r\ntail\r\n");
+    try vt.feed(
+        "\x1b]133;A\x07$ \x1b]133;B\x07one\r\n\x1b]133;C\x07out\r\nout\r\n" ++
+            "\x1b]133;A\x07$ \x1b]133;B\x07two\r\n\x1b]133;C\x07\x1b]133;A;k=s\x07> more\r\ntail\r\n",
+    );
     const b = vt.rows();
     try std.testing.expectEqual(e, b.epoch);
     try std.testing.expect(b.oldest > 0 or b.end > 5);
@@ -356,43 +411,23 @@ test "rowPrompt flags OSC 133 A rows, scrollback included, and prev/next walk th
     try std.testing.expectError(error.StaleRows, vt.prevPromptRow(e, b.end + 1));
 }
 
-test "vtSnapshot with history keeps the OSC 133 flag on the same rows" {
-    var src = try Vt.init(a, .{ .cols = 20, .rows = 3, .scrollback_lines = 100 });
-    defer src.deinit();
-    for (0..30) |i| {
-        var buf: [64]u8 = undefined;
-        const mark: []const u8 = if (i % 5 == 0) "\x1b]133;A\x07" else if (i % 11 == 0) "\x1b]133;A;k=s\x07" else "";
-        try src.feed(try std.fmt.bufPrint(&buf, "{s}row {d}\r\n", .{ mark, i }));
-    }
+/// A Vt of `src`'s size fed `src`'s vt replay.
+fn fromReplay(src: Vt, scrollback_lines: usize) !Vt {
     const replay = try src.vtSnapshot(a, .{ .history = 1000 });
     defer replay.deinit(a);
-    var dst = try Vt.init(a, .{ .cols = 20, .rows = 3, .scrollback_lines = 100 });
-    defer dst.deinit();
+    const size = src.size();
+    var dst = try Vt.init(a, .{
+        .cols = size.cols,
+        .rows = size.rows,
+        .scrollback_lines = scrollback_lines,
+    });
+    errdefer dst.deinit();
     try dst.feed(replay.bytes);
-    const rs = src.rows();
-    const rd = dst.rows();
-    try std.testing.expectEqual(rs.end - rs.oldest, rd.end - rd.oldest);
-    var starts: usize = 0;
-    for (0..rs.end - rs.oldest) |k| {
-        const want = try src.rowPrompt(rs.epoch, rs.oldest + k);
-        try std.testing.expectEqual(want, try dst.rowPrompt(rd.epoch, rd.oldest + k));
-        if (want == .start) starts += 1;
-    }
-    try std.testing.expect(starts > 3);
+    return dst;
 }
-
-test "a replay taken at an idle prompt behaves like the source for live output" {
-    var src = try Vt.init(a, .{ .cols = 10, .rows = 5 });
-    defer src.deinit();
-    try src.feed("old\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
-    const replay = try src.vtSnapshot(a, .{ .history = 100 });
-    defer replay.deinit(a);
-    var dst = try Vt.init(a, .{ .cols = 10, .rows = 5 });
-    defer dst.deinit();
-    try dst.feed(replay.bytes);
-    const live = "0123456789abcdef\r\nline2\r\n";
-    try src.feed(live);
-    try dst.feed(live);
+/// Both Vts hold as many rows and flag the same ones as OSC 133 prompts.
+/// Returns how many rows `src` flags.
+fn expectSamePromptRows(src: Vt, dst: Vt) !usize {
     const rs = src.rows();
     const rd = dst.rows();
     try std.testing.expectEqual(rs.end - rs.oldest, rd.end - rd.oldest);
@@ -402,25 +437,48 @@ test "a replay taken at an idle prompt behaves like the source for live output" 
         try std.testing.expectEqual(want, try dst.rowPrompt(rd.epoch, rd.oldest + k));
         if (want != .none) flagged += 1;
     }
-    try std.testing.expect(flagged >= 2);
+    return flagged;
+}
+
+test "vtSnapshot with history keeps the OSC 133 flag on the same rows" {
+    var src = try Vt.init(a, .{ .cols = 20, .rows = 3, .scrollback_lines = 100 });
+    defer src.deinit();
+    for (0..30) |i| {
+        var buf: [64]u8 = undefined;
+        const mark: []const u8 = if (i % 5 == 0)
+            "\x1b]133;A\x07"
+        else if (i % 11 == 0)
+            "\x1b]133;A;k=s\x07"
+        else
+            "";
+        try src.feed(try std.fmt.bufPrint(&buf, "{s}row {d}\r\n", .{ mark, i }));
+    }
+    var dst = try fromReplay(src, 100);
+    defer dst.deinit();
+    try std.testing.expect(try expectSamePromptRows(src, dst) > 3);
+}
+
+test "a replay taken at an idle prompt behaves like the source for live output" {
+    var src = try Vt.init(a, .{ .cols = 10, .rows = 5 });
+    defer src.deinit();
+    try src.feed("old\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+    var dst = try fromReplay(src, 10_000);
+    defer dst.deinit();
+    const live = "0123456789abcdef\r\nline2\r\n";
+    try src.feed(live);
+    try dst.feed(live);
+    try std.testing.expect(try expectSamePromptRows(src, dst) >= 2);
 }
 
 test "vtSnapshot keeps a blank prompt row flagged" {
     var src = try Vt.init(a, .{ .cols = 10, .rows = 3, .scrollback_lines = 100 });
     defer src.deinit();
     try src.feed("x\r\n\x1b]133;A\x07abc\x1b]133;C\x07\r\x1b[2K\nout\r\nmore\r\n");
-    const replay = try src.vtSnapshot(a, .{ .history = 100 });
-    defer replay.deinit(a);
-    var dst = try Vt.init(a, .{ .cols = 10, .rows = 3, .scrollback_lines = 100 });
+    var dst = try fromReplay(src, 100);
     defer dst.deinit();
-    try dst.feed(replay.bytes);
     const rs = src.rows();
-    const rd = dst.rows();
-    try std.testing.expectEqual(rs.end - rs.oldest, rd.end - rd.oldest);
     try std.testing.expectEqual(Vt.RowPrompt.start, try src.rowPrompt(rs.epoch, rs.oldest + 1));
-    for (0..rs.end - rs.oldest) |k| {
-        try std.testing.expectEqual(try src.rowPrompt(rs.epoch, rs.oldest + k), try dst.rowPrompt(rd.epoch, rd.oldest + k));
-    }
+    _ = try expectSamePromptRows(src, dst);
 }
 
 test "cursorShape follows DECSCUSR, and default means the program set none" {
@@ -455,7 +513,10 @@ test "cursorShape follows DECSCUSR, and default means the program set none" {
 
 test "the cursor shape survives a snapshot restore and a VT replay" {
     const S = Vt.CursorShape;
-    for ([_]struct { []const u8, S }{ .{ "", .{} }, .{ "\x1b[6 q", .{ .kind = .bar } }, .{ "\x1b[3 q", .{ .kind = .underline, .blink = true } } }) |case| {
+    for ([_]struct { []const u8, S }{ .{ "", .{} }, .{ "\x1b[6 q", .{ .kind = .bar } }, .{
+        "\x1b[3 q",
+        .{ .kind = .underline, .blink = true },
+    } }) |case| {
         var vt = try Vt.init(a, .{ .cols = 10, .rows = 3 });
         defer vt.deinit();
         try vt.feed(case[0]);
@@ -495,47 +556,48 @@ test "an erased cell keeps its background colour" {
     }
 }
 
-test "syncOutput follows DEC mode 2026" {
+test "mode getters follow DEC modes 2026, 1004 and 2031, fragmented, across a snapshot" {
+    const cases = [_]struct { mode: []const u8, get: *const fn (Vt) Error!bool }{
+        .{ .mode = "2026", .get = Vt.syncOutput },
+        .{ .mode = "1004", .get = Vt.focusReports },
+        .{ .mode = "2031", .get = Vt.colorSchemeReports },
+    };
+    var buf: [16]u8 = undefined;
+    for (cases) |case| {
+        var vt = try Vt.init(a, .{ .cols = 10, .rows = 3 });
+        defer vt.deinit();
+        try std.testing.expect(!try case.get(vt));
+        try vt.feed(try std.fmt.bufPrint(&buf, "\x1b[?{s}", .{case.mode[0..2]}));
+        try vt.feed(try std.fmt.bufPrint(&buf, "{s}hhalf", .{case.mode[2..]}));
+        try std.testing.expect(try case.get(vt));
+        // A snapshot taken with the mode on, mid-frame for 2026, restores it on.
+        const snap = try vt.snapshot(a);
+        defer snap.deinit(a);
+        var restored = try Vt.restore(a, snap, .{});
+        defer restored.deinit();
+        try std.testing.expect(try case.get(restored));
+        try vt.feed(try std.fmt.bufPrint(&buf, "frame\x1b[?{s}l", .{case.mode}));
+        try std.testing.expect(!try case.get(vt));
+        try vt.feed(try std.fmt.bufPrint(&buf, "\x1b[?{s}h\x1bc", .{case.mode}));
+        try std.testing.expect(!try case.get(vt));
+    }
+    // Set together, then one reset: the other stays on.
     var vt = try Vt.init(a, .{ .cols = 10, .rows = 3 });
     defer vt.deinit();
-    try std.testing.expect(!try vt.syncOutput());
-    try vt.feed("\x1b[?2026h");
-    try std.testing.expect(try vt.syncOutput());
-    try vt.feed("frame\x1b[?2026l");
-    try std.testing.expect(!try vt.syncOutput());
-    try vt.feed("\x1b[?2026h\x1bc");
-    try std.testing.expect(!try vt.syncOutput());
+    try vt.feed("\x1b[?1004;2031h\x1b[?1004l");
+    try std.testing.expect(!try vt.focusReports() and try vt.colorSchemeReports());
 }
-
-test "a snapshot taken mid-frame restores with synchronized output on" {
-    var vt = try Vt.init(a, .{ .cols = 10, .rows = 3 });
-    defer vt.deinit();
-    try vt.feed("\x1b[?2026hhalf");
-    const snap = try vt.snapshot(a);
-    defer snap.deinit(a);
-    var restored = try Vt.restore(a, snap, .{});
-    defer restored.deinit();
-    try std.testing.expect(try restored.syncOutput());
-}
-const Replies = struct {
-    buf: std.ArrayList(u8) = .empty,
-    fn cb(ctx: ?*anyopaque, bytes: []const u8) void {
-        const self: *@This() = @ptrCast(@alignCast(ctx.?));
-        self.buf.appendSlice(a, bytes) catch unreachable;
-    }
-    fn take(self: *@This(), vt: Vt, query: []const u8) ![]const u8 {
-        self.buf.clearRetainingCapacity();
-        try vt.feed(query);
-        return self.buf.items;
-    }
-};
 fn graphemeMode(vt: Vt, r: *Replies) ![]const u8 {
     return r.take(vt, "\x1b[?2027$p");
 }
 test "grapheme clustering is on: a Devanagari conjunct is two cells wide" {
     var r: Replies = .{};
-    defer r.buf.deinit(a);
-    var vt = try Vt.init(a, .{ .cols = 10, .rows = 2, .callbacks = .{ .context = &r, .write_pty = Replies.cb } });
+    defer r.deinit();
+    var vt = try Vt.init(a, .{
+        .cols = 10,
+        .rows = 2,
+        .callbacks = .{ .context = &r, .write_pty = Replies.cb },
+    });
     defer vt.deinit();
     try std.testing.expectEqualStrings("\x1b[?2027;1$y", try graphemeMode(vt, &r));
     try vt.feed("क्षि");
@@ -546,7 +608,7 @@ test "grapheme clustering is on: a Devanagari conjunct is two cells wide" {
 }
 test "mode 2027 survives snapshot and restore, on and off" {
     var r: Replies = .{};
-    defer r.buf.deinit(a);
+    defer r.deinit();
     for ([_]bool{ true, false }) |on| {
         var vt = try Vt.init(a, .{ .cols = 10, .rows = 2 });
         defer vt.deinit();
@@ -555,7 +617,10 @@ test "mode 2027 survives snapshot and restore, on and off" {
         defer snap.deinit(a);
         var restored = try Vt.restore(a, snap, .{ .context = &r, .write_pty = Replies.cb });
         defer restored.deinit();
-        try std.testing.expectEqualStrings(if (on) "\x1b[?2027;1$y" else "\x1b[?2027;2$y", try graphemeMode(restored, &r));
+        try std.testing.expectEqualStrings(
+            if (on) "\x1b[?2027;1$y" else "\x1b[?2027;2$y",
+            try graphemeMode(restored, &r),
+        );
         try restored.feed("क्षि");
         try std.testing.expectEqual(@as(u16, if (on) 2 else 3), restored.cursor().x);
         // The reset default is still on after restore.
@@ -563,27 +628,54 @@ test "mode 2027 survives snapshot and restore, on and off" {
         try std.testing.expectEqualStrings("\x1b[?2027;1$y", try graphemeMode(restored, &r));
     }
 }
-test "query replies: DA1 advertises OSC 52, XTVERSION, TN, color scheme" {
+test "query replies: DA1, XTVERSION, TN, color scheme" {
     var r: Replies = .{};
-    defer r.buf.deinit(a);
+    defer r.deinit();
     var vt = try Vt.init(a, .{ .callbacks = .{ .context = &r, .write_pty = Replies.cb } });
     defer vt.deinit();
-    try std.testing.expectEqualStrings("\x1b[?62;22;52c", try r.take(vt, "\x1b[c"));
+    try std.testing.expectEqualStrings("\x1b[?62;22c", try r.take(vt, "\x1b[c"));
     try std.testing.expectEqualStrings("\x1b[>1;0;0c", try r.take(vt, "\x1b[>c"));
     try std.testing.expectEqualStrings("", try r.take(vt, "\x1b[?996n"));
     try std.testing.expectEqualStrings("", try r.take(vt, "\x1bP+q544e\x1b\\"));
-    try vt.setReplies(.{ .xtversion = "venomx 1.2.3", .terminfo_name = "xterm-256color", .color_scheme = .dark });
+    try vt.setReplies(
+        .{ .xtversion = "venomx 1.2.3", .terminfo_name = "xterm-256color", .color_scheme = .dark },
+    );
     try std.testing.expectEqualStrings("\x1bP>|venomx 1.2.3\x1b\\", try r.take(vt, "\x1b[>q"));
     try std.testing.expectEqualStrings("\x1b[?997;1n", try r.take(vt, "\x1b[?996n"));
     const tn = try r.take(vt, "\x1bP+q544e\x1b\\");
     // "xterm-256color" in hex.
     try std.testing.expectEqualStrings("\x1bP1+r544E=787465726D2D323536636F6C6F72\x1b\\", tn);
-    try std.testing.expectError(error.InvalidValue, vt.setReplies(.{ .xtversion = &@as([65]u8, @splat('x')) }));
+    try std.testing.expectError(
+        error.InvalidValue,
+        vt.setReplies(.{ .xtversion = &@as([65]u8, @splat('x')) }),
+    );
+}
+test "Kitty graphics are off: the query gets no reply, DA1 still answers" {
+    // How programs feature-test: a graphics query, then DA1. A terminal
+    // without the protocol answers only DA1.
+    const probe = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";
+    var r: Replies = .{};
+    defer r.deinit();
+    var vt = try Vt.init(a, .{ .callbacks = .{ .context = &r, .write_pty = Replies.cb } });
+    defer vt.deinit();
+    try std.testing.expectEqualStrings("\x1b[?62;22c", try r.take(vt, probe));
+    try vt.feed("\x1bc\x1b[?1049h");
+    try std.testing.expectEqualStrings("\x1b[?62;22c", try r.take(vt, probe));
+    const snap = try vt.snapshot(a);
+    defer snap.deinit(a);
+    var restored = try Vt.restore(a, snap, .{ .context = &r, .write_pty = Replies.cb });
+    defer restored.deinit();
+    try std.testing.expectEqualStrings("\x1b[?62;22c", try r.take(restored, probe));
 }
 test "cell size answers XTWINOPS and survives resize" {
     var r: Replies = .{};
-    defer r.buf.deinit(a);
-    var vt = try Vt.init(a, .{ .cols = 80, .rows = 24, .cell = .{ .width = 10, .height = 20 }, .callbacks = .{ .context = &r, .write_pty = Replies.cb } });
+    defer r.deinit();
+    var vt = try Vt.init(a, .{
+        .cols = 80,
+        .rows = 24,
+        .cell = .{ .width = 10, .height = 20 },
+        .callbacks = .{ .context = &r, .write_pty = Replies.cb },
+    });
     defer vt.deinit();
     try std.testing.expectEqualStrings("\x1b[4;480;800t", try r.take(vt, "\x1b[14t"));
     try std.testing.expectEqualStrings("\x1b[6;20;10t", try r.take(vt, "\x1b[16t"));
@@ -597,4 +689,77 @@ test "cell size answers XTWINOPS and survives resize" {
     try std.testing.expectEqual(@as(u16, 4), vt.cursor().x);
     try std.testing.expectEqualStrings("\x1b[6;16;8t", try r.take(vt, "\x1b[16t"));
     try std.testing.expectEqual(Vt.CellSize{ .width = 8, .height = 16 }, vt.cellSize());
+}
+const Clip = struct {
+    writes: std.ArrayList(u8) = .empty,
+    reads: std.ArrayList(u8) = .empty,
+    replies: Replies = .{},
+    fn write(ctx: ?*anyopaque, w: Vt.ClipboardWrite) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        self.writes.print(a, "{c}:{s};", .{ @backingInt(w.selection), w.data }) catch unreachable;
+    }
+    fn read(ctx: ?*anyopaque, r: Vt.ClipboardRead) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        self.reads.append(a, @backingInt(r.selection)) catch unreachable;
+    }
+    fn reply(ctx: ?*anyopaque, bytes: []const u8) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        Replies.cb(&self.replies, bytes);
+    }
+    fn callbacks(self: *@This()) Vt.Callbacks {
+        return .{
+            .context = self,
+            .write_pty = reply,
+            .clipboard_write = write,
+            .clipboard_read = read,
+        };
+    }
+    fn deinit(self: *@This()) void {
+        self.writes.deinit(a);
+        self.reads.deinit(a);
+        self.replies.buf.deinit(a);
+    }
+};
+test "OSC 52: writes reach the callback decoded, reads are reported and not answered" {
+    var clip: Clip = .{};
+    defer clip.deinit();
+    var vt = try Vt.init(a, .{ .callbacks = clip.callbacks() });
+    defer vt.deinit();
+    try vt.feed("\x1b]52;c;aGVs");
+    try vt.feed("bG8=\x07\x1b]52;p;d29ybGQ=\x1b\\\x1b]52;s;\x1b\\\x1b]52;c;!!\x07");
+    try std.testing.expectEqualStrings("c:hello;p:world;s:;", clip.writes.items);
+    // The read is reported; the next reply is DA1 alone, with OSC 52.
+    try std.testing.expectEqualStrings(
+        "\x1b[?62;22;52c",
+        try clip.replies.take(vt, "\x1b]52;c;?\x07\x1b]52;p;?\x1b\\\x1b[c"),
+    );
+    try std.testing.expectEqualStrings("cp", clip.reads.items);
+    // Without the callbacks: nothing is reported or answered.
+    var r: Replies = .{};
+    defer r.deinit();
+    var plain = try Vt.init(a, .{ .callbacks = .{ .context = &r, .write_pty = Replies.cb } });
+    defer plain.deinit();
+    try std.testing.expectEqualStrings(
+        "\x1b[?62;22c",
+        try r.take(plain, "\x1b]52;c;aGk=\x07\x1b]52;c;?\x07\x1b[c"),
+    );
+}
+test "OSC 52: snapshot restore and vt replay call neither clipboard callback" {
+    var clip: Clip = .{};
+    defer clip.deinit();
+    var vt = try Vt.init(a, .{ .cols = 20, .rows = 3 });
+    defer vt.deinit();
+    try vt.feed("x\x1b]52;c;aGk=\x07\x1b]52;c;?\x07y");
+    const snap = try vt.snapshot(a);
+    defer snap.deinit(a);
+    var restored = try Vt.restore(a, snap, clip.callbacks());
+    defer restored.deinit();
+    const replay = try vt.vtSnapshot(a, .{});
+    defer replay.deinit(a);
+    var client = try Vt.init(a, .{ .cols = 20, .rows = 3, .callbacks = clip.callbacks() });
+    defer client.deinit();
+    try client.feed(replay.bytes);
+    try std.testing.expectEqualStrings("", clip.writes.items);
+    try std.testing.expectEqualStrings("", clip.reads.items);
+    try std.testing.expectEqualStrings("", clip.replies.buf.items);
 }

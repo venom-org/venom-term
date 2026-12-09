@@ -44,8 +44,33 @@ pub const Input = struct {
                 break :blk null;
             },
             .key_press, .key_release => |k| blk: {
-                if (self.probing and ev == .key_press and k.codepoint == vaxis.Key.f3 and @as(u8, @bitCast(k.mods)) == 0) break :blk null;
-                break :blk .{ .key = .{ .codepoint = normalizeKey(k.codepoint), .text = k.text, .shifted = k.shifted_codepoint, .base_layout = k.base_layout_codepoint, .mods = .{ .shift = k.mods.shift, .alt = k.mods.alt, .ctrl = k.mods.ctrl, .super = k.mods.super, .hyper = k.mods.hyper, .meta = k.mods.meta, .caps_lock = k.mods.caps_lock, .num_lock = k.mods.num_lock }, .keypad = keypad(k.codepoint), .action = if (ev == .key_release) .release else if (isRepeat(bytes[0..result.n])) .repeat else .press } };
+                if (self.probing and ev == .key_press and k.codepoint == vaxis.Key.f3 and
+                    @as(u8, @bitCast(k.mods)) == 0) break :blk null;
+                break :blk .{
+                    .key = .{
+                        .codepoint = normalizeKey(k.codepoint),
+                        .text = k.text,
+                        .shifted = k.shifted_codepoint,
+                        .base_layout = k.base_layout_codepoint,
+                        .mods = .{
+                            .shift = k.mods.shift,
+                            .alt = k.mods.alt,
+                            .ctrl = k.mods.ctrl,
+                            .super = k.mods.super,
+                            .hyper = k.mods.hyper,
+                            .meta = k.mods.meta,
+                            .caps_lock = k.mods.caps_lock,
+                            .num_lock = k.mods.num_lock,
+                        },
+                        .keypad = keypad(k.codepoint),
+                        .action = if (ev == .key_release)
+                            .release
+                        else if (isRepeat(bytes[0..result.n]))
+                            .repeat
+                        else
+                            .press,
+                    },
+                };
             },
             .mouse => |m| .{ .mouse = .{ .x = m.col, .y = m.row, .button = switch (m.button) {
                 .left => .left,
@@ -57,13 +82,24 @@ pub const Input = struct {
                 .wheel_left => .wheel_left,
                 .wheel_right => .wheel_right,
                 else => .extra,
-            }, .action = @fromBackingInt(@intCast(@backingInt(m.type))), .mods = .{ .shift = m.mods.shift, .alt = m.mods.alt, .ctrl = m.mods.ctrl } } },
+            }, .action = @fromBackingInt(@intCast(@backingInt(m.type))), .mods = .{
+                .shift = m.mods.shift,
+                .alt = m.mods.alt,
+                .ctrl = m.mods.ctrl,
+            } } },
             .mouse_leave => .mouse_leave,
             .focus_in => .{ .focus = true },
             .focus_out => .{ .focus = false },
             .paste_start => .paste_start,
             .paste_end => .paste_end,
-            .winsize => |s| .{ .resize = .{ .cols = s.cols, .rows = s.rows, .pixel_width = s.x_pixel, .pixel_height = s.y_pixel } },
+            .winsize => |s| .{
+                .resize = .{
+                    .cols = s.cols,
+                    .rows = s.rows,
+                    .pixel_width = s.x_pixel,
+                    .pixel_height = s.y_pixel,
+                },
+            },
             else => null,
         };
         return .{ .consumed = result.n, .event = event };
@@ -86,7 +122,14 @@ fn legacyControl(bytes: []const u8) ?Input.Result {
         0x1c...0x1f => byte + @as(u21, 0x40),
         else => return null,
     };
-    const key: Input.Key = .{ .codepoint = name, .text = null, .shifted = null, .base_layout = null, .mods = .{ .ctrl = true, .alt = alt }, .action = .press };
+    const key: Input.Key = .{
+        .codepoint = name,
+        .text = null,
+        .shifted = null,
+        .base_layout = null,
+        .mods = .{ .ctrl = true, .alt = alt },
+        .action = .press,
+    };
     return .{ .consumed = if (alt) 2 else 1, .event = .{ .key = key } };
 }
 // Upstream currently folds Kitty repeats into key_press. Recover the event
@@ -99,9 +142,63 @@ fn isRepeat(bytes: []const u8) bool {
     const colon = std.mem.indexOfScalar(u8, modifier, ':') orelse return false;
     return std.mem.eql(u8, modifier[colon + 1 ..], "2");
 }
-const keypad_names = .{ "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "enter", "decimal", "add", "subtract", "multiply", "divide", "equal" };
-const keypad_values = .{ Input.Keypad.zero, Input.Keypad.one, Input.Keypad.two, Input.Keypad.three, Input.Keypad.four, Input.Keypad.five, Input.Keypad.six, Input.Keypad.seven, Input.Keypad.eight, Input.Keypad.nine, Input.Keypad.enter, Input.Keypad.decimal, Input.Keypad.add, Input.Keypad.subtract, Input.Keypad.multiply, Input.Keypad.divide, Input.Keypad.equal };
-const keypad_codepoints = .{ '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 13, '.', '+', '-', '*', '/', '=' };
+const keypad_names = .{
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "enter",
+    "decimal",
+    "add",
+    "subtract",
+    "multiply",
+    "divide",
+    "equal",
+};
+const keypad_values = .{
+    Input.Keypad.zero,
+    Input.Keypad.one,
+    Input.Keypad.two,
+    Input.Keypad.three,
+    Input.Keypad.four,
+    Input.Keypad.five,
+    Input.Keypad.six,
+    Input.Keypad.seven,
+    Input.Keypad.eight,
+    Input.Keypad.nine,
+    Input.Keypad.enter,
+    Input.Keypad.decimal,
+    Input.Keypad.add,
+    Input.Keypad.subtract,
+    Input.Keypad.multiply,
+    Input.Keypad.divide,
+    Input.Keypad.equal,
+};
+const keypad_codepoints = .{
+    '0',
+    '1',
+    '2',
+    '3',
+    '4',
+    '5',
+    '6',
+    '7',
+    '8',
+    '9',
+    13,
+    '.',
+    '+',
+    '-',
+    '*',
+    '/',
+    '=',
+};
 fn keypad(cp: u21) ?Input.Keypad {
     inline for (keypad_names, keypad_values) |name, value| {
         if (cp == @field(vaxis.Key, "kp_" ++ name)) return value;
@@ -112,7 +209,34 @@ fn normalizeKey(cp: u21) u21 {
     inline for (keypad_names, keypad_codepoints) |name, value| {
         if (cp == @field(vaxis.Key, "kp_" ++ name)) return value;
     }
-    inline for (.{ "escape", "enter", "tab", "backspace", "up", "down", "left", "right", "home", "end", "insert", "delete", "page_up", "page_down", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12" }) |name| {
+    inline for (.{
+        "escape",
+        "enter",
+        "tab",
+        "backspace",
+        "up",
+        "down",
+        "left",
+        "right",
+        "home",
+        "end",
+        "insert",
+        "delete",
+        "page_up",
+        "page_down",
+        "f1",
+        "f2",
+        "f3",
+        "f4",
+        "f5",
+        "f6",
+        "f7",
+        "f8",
+        "f9",
+        "f10",
+        "f11",
+        "f12",
+    }) |name| {
         if (cp == @field(vaxis.Key, name)) return @backingInt(@field(Input.NamedKey, name));
     }
     // Other backend function keys are intentionally unrepresented in v0.
@@ -167,20 +291,46 @@ test "legacy bytes through the parser come back as the chord exactly when legacy
             const sent: []const u8 = if (alt) &.{ 0x1b, byte } else &.{byte};
             var input: Input = .{};
             const k = (try input.parse(sent)).event.?.key;
-            const got = keys.fromKey(k.codepoint, .{ .ctrl = k.mods.ctrl, .alt = k.mods.alt, .shift = k.mods.shift, .super = k.mods.super }, k.shifted, k.text);
+            const got = keys.fromKey(
+                k.codepoint,
+                .{
+                    .ctrl = k.mods.ctrl,
+                    .alt = k.mods.alt,
+                    .shift = k.mods.shift,
+                    .super = k.mods.super,
+                },
+                k.shifted,
+                k.text,
+            );
             var want: keys.Chord = keys.parseChord(&.{ 'c', 't', 'r', 'l', '+', name }).?;
             want.mods.alt = alt;
             std.testing.expectEqual(keys.legacyDeliverable(want), got.eql(want)) catch |err| {
-                std.debug.print("ctrl{s}+{c}: got cp={d} ctrl={} alt={}\n", .{ if (alt) "+alt" else "", name, got.cp, got.mods.ctrl, got.mods.alt });
+                std.debug.print(
+                    "ctrl{s}+{c}: got cp={d} ctrl={} alt={}\n",
+                    .{ if (alt) "+alt" else "", name, got.cp, got.mods.ctrl, got.mods.alt },
+                );
                 return err;
             };
         }
     }
     // Alt+Enter, Alt+Tab and Alt+Backspace stay themselves.
     var input: Input = .{};
-    for ([_][]const u8{ "\x1b\x0d", "\x1b\x09", "\x1b\x08", "\x1b\x7f", "\x1b\x01" }, [_][]const u8{ "alt+enter", "alt+tab", "alt+backspace", "alt+backspace", "ctrl+alt+a" }) |sent, name| {
+    for ([_][]const u8{ "\x1b\x0d", "\x1b\x09", "\x1b\x08", "\x1b\x7f", "\x1b\x01" }, [_][]const u8{
+        "alt+enter",
+        "alt+tab",
+        "alt+backspace",
+        "alt+backspace",
+        "ctrl+alt+a",
+    }) |sent, name| {
         const k = (try input.parse(sent)).event.?.key;
-        try std.testing.expect(keys.fromKey(k.codepoint, .{ .ctrl = k.mods.ctrl, .alt = k.mods.alt, .shift = k.mods.shift, .super = k.mods.super }, k.shifted, k.text).eql(keys.parseChord(name).?));
+        try std.testing.expect(
+            keys.fromKey(k.codepoint, .{
+                .ctrl = k.mods.ctrl,
+                .alt = k.mods.alt,
+                .shift = k.mods.shift,
+                .super = k.mods.super,
+            }, k.shifted, k.text).eql(keys.parseChord(name).?),
+        );
     }
 }
 
@@ -204,7 +354,14 @@ test "legacy control bytes reach a legacy pane unchanged and a Kitty pane as the
         const k = r.event.?.key;
         try std.testing.expect(k.mods.ctrl);
         try std.testing.expectEqual(@as(?[]const u8, null), k.text);
-        try std.testing.expect(keys.fromKey(k.codepoint, .{ .ctrl = k.mods.ctrl, .alt = k.mods.alt, .shift = k.mods.shift, .super = k.mods.super }, k.shifted, k.text).eql(keys.parseChord(case.chord).?));
+        try std.testing.expect(
+            keys.fromKey(k.codepoint, .{
+                .ctrl = k.mods.ctrl,
+                .alt = k.mods.alt,
+                .shift = k.mods.shift,
+                .super = k.mods.super,
+            }, k.shifted, k.text).eql(keys.parseChord(case.chord).?),
+        );
         var vt = try @import("vt").Vt.init(a, .{});
         defer vt.deinit();
         const legacy = try vt.encodeKey(a, k);
@@ -225,7 +382,10 @@ test "every legacy control byte reaches a legacy pane unchanged, with or without
     while (byte <= 0x7f) : (byte += 1) {
         if (byte >= 0x20 and byte < 0x7f) continue;
         // Bare 0x08 is the Backspace key, which sends DEL.
-        const pairs = [_][]const u8{ if (byte == 0x1b or byte == 0x08) "" else &.{byte}, &.{ 0x1b, byte } };
+        const pairs = [_][]const u8{
+            if (byte == 0x1b or byte == 0x08) "" else &.{byte},
+            &.{ 0x1b, byte },
+        };
         for (pairs) |sent| {
             if (sent.len == 0) continue;
             var input: Input = .{};
@@ -239,8 +399,14 @@ test "every legacy control byte reaches a legacy pane unchanged, with or without
 test "a control byte after other input and a Kitty report keep their own meaning" {
     var input: Input = .{};
     // A lone ESC stays for the caller's timeout; CSI and SS3 are not Alt+key.
-    try std.testing.expectEqual(@backingInt(Input.NamedKey.escape), (try input.parse("\x1b")).event.?.key.codepoint);
-    try std.testing.expectEqual(@backingInt(Input.NamedKey.up), (try input.parse("\x1b[A")).event.?.key.codepoint);
+    try std.testing.expectEqual(
+        @backingInt(Input.NamedKey.escape),
+        (try input.parse("\x1b")).event.?.key.codepoint,
+    );
+    try std.testing.expectEqual(
+        @backingInt(Input.NamedKey.up),
+        (try input.parse("\x1b[A")).event.?.key.codepoint,
+    );
     const r = try input.parse("\x1c\x1d");
     try std.testing.expectEqual(@as(usize, 1), r.consumed);
     try std.testing.expectEqual(@as(u21, '\\'), r.event.?.key.codepoint);

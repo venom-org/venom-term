@@ -52,10 +52,10 @@ pub const ParseResult = union(enum) { ok: Template, failed: Failure };
 // ------------------------------------------------------------- variables
 
 const fixed = [_][]const u8{
-    "session.id",   "session.name", "window.index", "window.name",     "window.id",
-    "window.label", "pane.id",      "pane.cwd",     "pane.process",    "pane.command",
-    "pane.title",   "pane.program", "pane.label",   "attention.count", "host",
-    "user",         "clock",
+    "session.id",      "session.name", "workspace.number",  "workspace.name",  "workspace.id",
+    "workspace.label", "pane.id",      "pane.cwd",          "pane.process",    "pane.command",
+    "pane.title",      "pane.program", "pane.label",        "attention.count", "host",
+    "user",            "clock",        "pane.border_title",
 };
 
 fn validField(f: []const u8) bool {
@@ -116,12 +116,16 @@ const Parser = struct {
             }
             switch (c) {
                 '{' => {
-                    if (lit.items.len > 0) try out.append(self.a, .{ .literal = try lit.toOwnedSlice(self.a) });
+                    if (lit.items.len > 0) try out.append(self.a, .{
+                        .literal = try lit.toOwnedSlice(self.a),
+                    });
                     try out.append(self.a, .{ .variable = try self.variable() });
                 },
                 '[' => {
                     if (inside) return self.fail(self.pos, .nested_optional);
-                    if (lit.items.len > 0) try out.append(self.a, .{ .literal = try lit.toOwnedSlice(self.a) });
+                    if (lit.items.len > 0) try out.append(self.a, .{
+                        .literal = try lit.toOwnedSlice(self.a),
+                    });
                     const open = self.pos;
                     self.pos += 1;
                     const inner = try self.nodes(true);
@@ -148,8 +152,11 @@ const Parser = struct {
         const open = self.pos;
         self.pos += 1;
         const name_start = self.pos;
-        while (self.pos < self.src.len and std.mem.indexOfScalar(u8, ":|}", self.src[self.pos]) == null) : (self.pos += 1) {
-            if (self.src[self.pos] == '{' or self.src[self.pos] == '[' or self.src[self.pos] == ']') return self.fail(self.pos, .unbalanced);
+        while (self.pos < self.src.len and
+            std.mem.indexOfScalar(u8, ":|}", self.src[self.pos]) == null) : (self.pos += 1)
+        {
+            if (self.src[self.pos] == '{' or self.src[self.pos] == '[' or
+                self.src[self.pos] == ']') return self.fail(self.pos, .unbalanced);
         }
         if (self.pos >= self.src.len) return self.fail(open, .unbalanced);
         const name = self.src[name_start..self.pos];
@@ -158,7 +165,9 @@ const Parser = struct {
         if (self.src[self.pos] == ':') {
             self.pos += 1;
             const spec_start = self.pos;
-            while (self.pos < self.src.len and self.src[self.pos] != '|' and self.src[self.pos] != '}') : (self.pos += 1) {
+            while (self.pos < self.src.len and self.src[self.pos] != '|' and
+                self.src[self.pos] != '}') : (self.pos += 1)
+            {
                 if (self.src[self.pos] == '{') return self.fail(self.pos, .unbalanced);
             }
             if (self.pos >= self.src.len) return self.fail(open, .unbalanced);
@@ -238,7 +247,20 @@ pub const Clock = struct {
 
     pub fn format(self: Clock, w: *std.Io.Writer, spec: []const u8) std.Io.Writer.Error!void {
         const days = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
-        const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+        const months = [_][]const u8{
+            "Jan",
+            "Feb",
+            "Mar",
+            "Apr",
+            "May",
+            "Jun",
+            "Jul",
+            "Aug",
+            "Sep",
+            "Oct",
+            "Nov",
+            "Dec",
+        };
         var i: usize = 0;
         while (i < spec.len) : (i += 1) {
             if (spec[i] != '%' or i + 1 == spec.len) {
@@ -304,7 +326,8 @@ fn value(a: std.mem.Allocator, v: Var, lookup: Lookup) ![]const u8 {
 
 /// True for C0, DEL, C1 and the bidi controls (the same cleaning pane titles get).
 fn removed(cp: u21) bool {
-    return cp < 0x20 or (cp >= 0x7f and cp <= 0x9f) or cp == 0x061c or cp == 0x200e or cp == 0x200f or
+    return cp < 0x20 or (cp >= 0x7f and cp <= 0x9f) or
+        cp == 0x061c or cp == 0x200e or cp == 0x200f or
         (cp >= 0x202a and cp <= 0x202e) or (cp >= 0x2066 and cp <= 0x2069);
 }
 
@@ -354,7 +377,12 @@ pub fn render(a: std.mem.Allocator, t: Template, lookup: Lookup) ![]const u8 {
 }
 
 /// Parse and render in one step; an invalid template renders as null.
-pub fn renderSource(a: std.mem.Allocator, source: []const u8, kind: Kind, lookup: Lookup) !?[]const u8 {
+pub fn renderSource(
+    a: std.mem.Allocator,
+    source: []const u8,
+    kind: Kind,
+    lookup: Lookup,
+) !?[]const u8 {
     return switch (try parse(a, source, kind)) {
         .ok => |t| try render(a, t, lookup),
         .failed => null,
@@ -380,8 +408,15 @@ fn expectFailure(source: []const u8, kind: Kind, offset: usize, reason: Reason) 
 
 test "an optional group drops whole when a variable inside is empty" {
     try expectRender("~/src", "{pane.cwd}[ › {pane.process}]", &.{.{ "pane.cwd", "~/src" }});
-    try expectRender("~/src", "{pane.cwd}[ › {pane.process}]", &.{ .{ "pane.cwd", "~/src" }, .{ "pane.process", "" } });
-    try expectRender("~/src › nvim", "{pane.cwd}[ › {pane.process}]", &.{ .{ "pane.cwd", "~/src" }, .{ "pane.process", "nvim" } });
+    try expectRender("~/src", "{pane.cwd}[ › {pane.process}]", &.{
+        .{ "pane.cwd", "~/src" },
+        .{ "pane.process", "" },
+    });
+    try expectRender(
+        "~/src › nvim",
+        "{pane.cwd}[ › {pane.process}]",
+        &.{ .{ "pane.cwd", "~/src" }, .{ "pane.process", "nvim" } },
+    );
     // A literal-only group always shows; a fallback keeps a group.
     try expectRender("(x)", "[(x)]", &.{});
     try expectRender("[-]", "[[[{pane.tag.branch|-}]]]", &.{});
@@ -391,8 +426,17 @@ test "an unknown variable fails with its offset" {
     try expectFailure("ok {pane.nope}", .segment, 4, .unknown_variable);
     // event.* only in rules.
     try expectFailure("{event.exit_code}", .segment, 1, .unknown_variable);
-    try testing.expectEqual(@as(?Failure, null), try check(testing.allocator, "{event.command} {event.exit_code}", .rule));
+    try testing.expectEqual(
+        @as(?Failure, null),
+        try check(testing.allocator, "{event.command} {event.exit_code}", .rule),
+    );
     try expectFailure("{pane.tag.Bad}", .segment, 1, .unknown_variable);
+    // A workspace has a number, not an index.
+    try testing.expectEqual(
+        @as(?Failure, null),
+        try check(testing.allocator, "{workspace.number}", .segment),
+    );
+    try expectFailure("{workspace.index}", .segment, 1, .unknown_variable);
 }
 
 test "template syntax errors name the offset" {
@@ -412,7 +456,11 @@ test "escapes, fallbacks and the tag variable" {
     try expectRender("-", "{pane.tag.branch|-}", &.{});
     try expectRender("main", "{pane.tag.branch|-}", &.{.{ "pane.tag.branch", "main" }});
     try expectRender("", "{pane.tag.branch|}", &.{});
-    try expectRender("cargo 101", "{event.command} {event.exit_code}", &.{ .{ "event.command", "cargo" }, .{ "event.exit_code", "101" } });
+    try expectRender(
+        "cargo 101",
+        "{event.command} {event.exit_code}",
+        &.{ .{ "event.command", "cargo" }, .{ "event.exit_code", "101" } },
+    );
 }
 
 test "clock: strftime subset, default spec and epoch conversion" {
@@ -424,13 +472,25 @@ test "clock: strftime subset, default spec and epoch conversion" {
     try testing.expectEqual(@as(u16, 2026), c.year);
     try testing.expectEqual(@as(u8, 4), c.weekday);
     const none: []const Pair = &.{};
-    try testing.expectEqualStrings("14:02", (try renderSource(a, "{clock}", .segment, pairs(&none, c))).?);
-    try testing.expectEqualStrings("Thu 12 14:02", (try renderSource(a, "{clock:%a %d %H:%M}", .segment, pairs(&none, c))).?);
-    try testing.expectEqualStrings("2026-11-12 05 PM % Nov 26", (try renderSource(a, "{clock:%Y-%m-%d %S %p %% %b %y}", .segment, pairs(&none, c))).?);
+    try testing.expectEqualStrings(
+        "14:02",
+        (try renderSource(a, "{clock}", .segment, pairs(&none, c))).?,
+    );
+    try testing.expectEqualStrings(
+        "Thu 12 14:02",
+        (try renderSource(a, "{clock:%a %d %H:%M}", .segment, pairs(&none, c))).?,
+    );
+    try testing.expectEqualStrings(
+        "2026-11-12 05 PM % Nov 26",
+        (try renderSource(a, "{clock:%Y-%m-%d %S %p %% %b %y}", .segment, pairs(&none, c))).?,
+    );
     // A UTC offset moves the day.
     try testing.expectEqual(@as(u8, 13), Clock.fromEpoch(1794492125, 11 * 3600).day);
     // No clock supplied: the fallback.
-    try testing.expectEqualStrings("--", (try renderSource(a, "{clock|--}", .segment, pairs(&none, null))).?);
+    try testing.expectEqualStrings(
+        "--",
+        (try renderSource(a, "{clock|--}", .segment, pairs(&none, null))).?,
+    );
 }
 
 test "output is cleaned of controls and capped at 256 bytes on a cluster boundary" {
@@ -438,7 +498,11 @@ test "output is cleaned of controls and capped at 256 bytes on a cluster boundar
     defer arena.deinit();
     const a = arena.allocator();
     try testing.expectEqualStrings("ab\u{fffd}c", try clean(a, "a\x1b\u{202e}b\xff\u{85}c\x7f"));
-    const long = "界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界界"; // 300 bytes
+    const long = // 300 bytes
+        "界界界界界界界界界界界界界界界界界界界界界界界界界" ++
+        "界界界界界界界界界界界界界界界界界界界界界界界界界" ++
+        "界界界界界界界界界界界界界界界界界界界界界界界界界" ++
+        "界界界界界界界界界界界界界界界界界界界界界界界界界";
     const capped = try clean(a, long);
     try testing.expectEqual(@as(usize, 255), capped.len);
     try testing.expect(std.unicode.utf8ValidateSlice(capped));

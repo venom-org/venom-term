@@ -1,37 +1,38 @@
 //! Theme roles for widgets.
 //! Widgets never take raw colours; they ask the theme for a role. The
-//! colours come from the Venom theme (`theme.zig`).
+//! colours come from the theme (`theme.zig`).
 const std = @import("std");
 const types = @import("types");
 const Style = types.Style;
 
 pub const Role = enum {
-    /// Primary text (`bone`).
+    /// Primary text (theme role `fg`).
     normal,
-    /// Secondary text (`bone-dim`).
+    /// Secondary text (`fg_dim`).
     secondary,
     /// Labels, timestamps, group headers (`muted`).
     muted,
     /// Disabled text and placeholders (`faint`).
     faint,
-    /// The product's signal: focus, active state, prompt.
+    /// The signal (`Chrome.signal_swatch`, or the theme's `accent`): focus,
+    /// active state, prompt.
     accent,
     ok,
     warn,
     err,
     info,
-    /// Inactive borders (`rule`).
+    /// Inactive borders (`border`).
     border,
     /// Focused borders (the signal).
     border_focus,
     title,
     title_focus,
-    /// Selected rows (`grave`); usually only a background.
+    /// Selected rows (`bg_bar`); usually only a background.
     selection,
 };
 
 /// Build one with `theme.Chrome.widgets()` (src/theme.zig), which maps
-/// these roles onto the brand theme, edition and colour mode.
+/// these roles onto the theme, signal and colour mode.
 pub const Theme = struct {
     normal: Style,
     secondary: Style,
@@ -48,8 +49,9 @@ pub const Theme = struct {
     title_focus: Style,
     selection: Style,
 
-    /// The default theme: `trve`, venom edition, ANSI 16 colours, so the
-    /// terminal (or venomx's `.theme` ZON) decides the actual colours.
+    /// The default theme: `trve` with its `accent` as the signal, ANSI 16
+    /// colours, so the terminal (or the multiplexer's theme) decides the
+    /// actual colours.
     pub const default: Theme = (@import("../theme.zig").Chrome{}).widgets();
 
     pub fn style(self: *const Theme, role: Role) Style {
@@ -66,7 +68,15 @@ pub fn overlay(base: Style, top: Style) Style {
     if (top.bg != .default) out.bg = top.bg;
     if (top.ul != .default) out.ul = top.ul;
     if (top.underline != .off) out.underline = top.underline;
-    inline for (.{ "bold", "dim", "italic", "blink", "reverse", "invisible", "strikethrough" }) |flag| {
+    inline for (.{
+        "bold",
+        "dim",
+        "italic",
+        "blink",
+        "reverse",
+        "invisible",
+        "strikethrough",
+    }) |flag| {
         if (@field(top, flag)) @field(out, flag) = true;
     }
     return out;

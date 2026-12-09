@@ -245,7 +245,12 @@ pub const Chunker = struct {
         const end_row = self.end_row;
         if (rows > end_row or rows > std.math.maxInt(u32)) return error.InvalidSnapshot;
         self.end_row -= rows;
-        return .{ .bytes = self.bytes[start..self.at], .end_row = end_row, .rows = @intCast(rows), .last = last };
+        return .{
+            .bytes = self.bytes[start..self.at],
+            .end_row = end_row,
+            .rows = @intCast(rows),
+            .last = last,
+        };
     }
 };
 

@@ -1,12 +1,17 @@
 //! Pane-stream snapshot tests.
 const std = @import("std");
-const Vt = @import("vt.zig").Vt;
+const Vt = @import("root.zig").Vt;
+const Replies = @import("testing.zig").Replies;
 const a = std.testing.allocator;
 
 fn fill(vt: Vt, lines: usize) !void {
     for (0..lines) |i| {
         var buf: [64]u8 = undefined;
-        try vt.feed(try std.fmt.bufPrint(&buf, "\x1b[3{d}mline {d:0>5} \xe7\x95\x8c\x1b[0m\r\n", .{ i % 8, i }));
+        try vt.feed(try std.fmt.bufPrint(
+            &buf,
+            "\x1b[3{d}mline {d:0>5} \xe7\x95\x8c\x1b[0m\r\n",
+            .{ i % 8, i },
+        ));
     }
 }
 fn exportAll(vt: Vt) ![]u8 {
@@ -25,21 +30,25 @@ fn decodePrefix(s: Vt.SnapshotStream, piece: usize) !Vt {
     var dec = try Vt.Decoder.init(a, .{});
     errdefer dec.deinit();
     var at: usize = 0;
-    while (at < s.prefix.len) : (at += piece) try dec.feedPrefix(s.prefix[at..@min(at + piece, s.prefix.len)]);
+    while (at < s.prefix.len) : (at += piece) try dec.feedPrefix(
+        s.prefix[at..@min(at + piece, s.prefix.len)],
+    );
     return dec.ready(s.ready);
 }
 
-test "format names carry the ghostty pin" {
-    try std.testing.expectEqualStrings("0fa3d577a561", Vt.ghostty_pin);
-    try std.testing.expectEqualStrings("ghostty/1@0fa3d577a561", Vt.ghostty_format);
+test "format names: vt, and ghostty/1@ with the 12-digit ghostty pin" {
+    // The pin itself is build.zig's to check; this guards the wire names.
     try std.testing.expectEqualStrings("vt", Vt.vt_format);
+    try std.testing.expectEqual(@as(usize, 12), Vt.ghostty_pin.len);
+    for (Vt.ghostty_pin) |ch| try std.testing.expect(std.ascii.isHex(ch));
+    try std.testing.expectEqualStrings("ghostty/1@", Vt.ghostty_format[0..10]);
+    try std.testing.expectEqualStrings(Vt.ghostty_pin, Vt.ghostty_format[10..]);
 }
 
 test "stream: READY metadata and per-chunk row counts match rows()" {
     var src = try Vt.init(a, .{ .cols = 80, .rows = 24, .scrollback_lines = 20_000 });
     defer src.deinit();
     try fill(src, 5000);
-    while (try src.compress()) {}
     var s = try src.streamSnapshot(a);
     defer s.deinit(a);
     const r = src.rows();
@@ -51,7 +60,10 @@ test "stream: READY metadata and per-chunk row counts match rows()" {
 
     var dst = try decodePrefix(s, 7);
     defer dst.deinit();
-    try std.testing.expectEqual(Vt.Rows{ .epoch = r.epoch, .oldest = s.ready.top, .end = r.end, .active = r.active }, dst.rows());
+    try std.testing.expectEqual(
+        Vt.Rows{ .epoch = r.epoch, .oldest = s.ready.top, .end = r.end, .active = r.active },
+        dst.rows(),
+    );
     try std.testing.expect(dst.historyPending());
 
     var expected_end = s.ready.top;
@@ -111,7 +123,10 @@ test "stream: live feed between history chunks, then resize aborts" {
     const first = (try s2.nextHistory(2048)).?;
     _ = try dst2.feedHistory(first.bytes);
     try dst2.resize(30, 10);
-    try std.testing.expectError(error.StaleRows, dst2.feedHistory((try s2.nextHistory(2048)).?.bytes));
+    try std.testing.expectError(
+        error.StaleRows,
+        dst2.feedHistory((try s2.nextHistory(2048)).?.bytes),
+    );
     try std.testing.expect(!dst2.historyPending());
     try std.testing.expectError(error.InvalidValue, dst2.feedHistory("x"));
 }
@@ -189,8 +204,12 @@ test "vt replay reproduces screen, history, styles, cursor and terminal state" {
     var src = try Vt.init(a, .{ .cols = 20, .rows = 5 });
     defer src.deinit();
     try fill(src, 12);
-    try src.feed("\x1b]2;my title\x07\x1b]8;;https://x.test\x07link\x1b]8;;\x07 \x1b[1;4:3mbold\x1b[0m e\xcc\x81");
-    try src.feed("\x1b[6 q\x1b[?2004h\x1b[?1006h\x1b[?1002h\x1b[?1h\x1b[>4;2m\x1b]11;rgb:10/20/30\x07");
+    try src.feed(
+        "\x1b]2;my title\x07\x1b]8;;https://x.test\x07link\x1b]8;;\x07 \x1b[1;4:3mbold\x1b[0m e\xcc\x81",
+    );
+    try src.feed(
+        "\x1b[6 q\x1b[?2004h\x1b[?1006h\x1b[?1002h\x1b[?1h\x1b[>4;2m\x1b]11;rgb:10/20/30\x07",
+    );
     try src.feed("\x1b[2;3H\x1b7\x1b[2;4r\x1b[4;7H\x1b[38;2;1;2;3m");
     const replay = try src.vtSnapshot(a, .{ .history = 3 });
     defer replay.deinit(a);
@@ -279,39 +298,100 @@ test "vt replay is labelled at the last ground state" {
 }
 
 test "host query colors do not recolor snapshots and program overrides win" {
-    const Replies = struct {
-        bytes: std.ArrayList(u8) = .empty,
-        fn write(ctx: ?*anyopaque, bytes: []const u8) void {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            self.bytes.appendSlice(std.testing.allocator, bytes) catch @panic("OOM");
-        }
-    };
-    const gpa = std.testing.allocator;
-    var replies: Replies = .{};
-    defer replies.bytes.deinit(gpa);
-    var vt = try Vt.init(gpa, .{ .callbacks = .{ .context = &replies, .write_pty = Replies.write } });
+    var r: Replies = .{};
+    defer r.deinit();
+    var vt = try Vt.init(a, .{ .callbacks = .{ .context = &r, .write_pty = Replies.cb } });
     defer vt.deinit();
     try vt.feed("hello");
-    const before = try vt.snapshot(gpa);
-    defer before.deinit(gpa);
-    vt.setQueryColors(.{ .fg = .{ 0x11, 0x22, 0x33 }, .bg = .{ 0x44, 0x55, 0x66 }, .cursor = .{ 0x77, 0x88, 0x99 } });
-    try vt.feed("\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07");
-    try std.testing.expect(std.mem.indexOf(u8, replies.bytes.items, "1111/2222/3333") != null);
-    try std.testing.expect(std.mem.indexOf(u8, replies.bytes.items, "4444/5555/6666") != null);
-    try std.testing.expect(std.mem.indexOf(u8, replies.bytes.items, "7777/8888/9999") != null);
-    const after = try vt.snapshot(gpa);
-    defer after.deinit(gpa);
+    const before = try vt.snapshot(a);
+    defer before.deinit(a);
+    vt.setQueryColors(
+        .{
+            .fg = .{ 0x11, 0x22, 0x33 },
+            .bg = .{ 0x44, 0x55, 0x66 },
+            .cursor = .{ 0x77, 0x88, 0x99 },
+        },
+    );
+    const got = try r.take(vt, "\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07");
+    try std.testing.expect(std.mem.indexOf(u8, got, "1111/2222/3333") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "4444/5555/6666") != null);
+    try std.testing.expect(std.mem.indexOf(u8, got, "7777/8888/9999") != null);
+    const after = try vt.snapshot(a);
+    defer after.deinit(a);
     try std.testing.expectEqualSlices(u8, before.bytes, after.bytes);
-    replies.bytes.clearRetainingCapacity();
-    try vt.feed("\x1b]10;#abcdef\x07\x1b]10;?\x07");
-    try std.testing.expect(std.mem.indexOf(u8, replies.bytes.items, "abab/cdcd/efef") != null);
-    replies.bytes.clearRetainingCapacity();
-    try vt.feed("\x1b]110\x07\x1b]10;?\x07");
-    try std.testing.expect(std.mem.indexOf(u8, replies.bytes.items, "1111/2222/3333") != null);
+    const own = try r.take(vt, "\x1b]10;#abcdef\x07\x1b]10;?\x07");
+    try std.testing.expect(std.mem.indexOf(u8, own, "abab/cdcd/efef") != null);
+    const reset = try r.take(vt, "\x1b]110\x07\x1b]10;?\x07");
+    try std.testing.expect(std.mem.indexOf(u8, reset, "1111/2222/3333") != null);
     vt.setQueryColors(.{});
-    replies.bytes.clearRetainingCapacity();
-    try vt.feed("\x1b]10;?\x07");
-    try std.testing.expect(std.mem.indexOf(u8, replies.bytes.items, "1111/2222/3333") == null);
+    const dropped = try r.take(vt, "\x1b]10;?\x07");
+    try std.testing.expect(std.mem.indexOf(u8, dropped, "1111/2222/3333") == null);
+}
+
+test "OSC 4 queries for ANSI 0 to 15 are answered only from a query palette" {
+    var r: Replies = .{};
+    defer r.deinit();
+    var vt = try Vt.init(a, .{ .callbacks = .{ .context = &r, .write_pty = Replies.cb } });
+    defer vt.deinit();
+    // Without a palette: no answer for 0 to 15, the xterm default for 16.
+    try std.testing.expectEqualStrings(
+        "\x1b]4;16;rgb:0000/0000/0000\x07",
+        try r.take(vt, "\x1b]4;1;?\x07\x1b]4;15;?;16;?\x07"),
+    );
+    var palette: [16][3]u8 = undefined;
+    for (&palette, 0..) |*rgb, i| rgb.* = .{ @intCast(i), 0x10, 0x20 };
+    const before = try vt.snapshot(a);
+    defer before.deinit(a);
+    vt.setQueryColors(.{ .palette = palette });
+    for (0..16) |i| {
+        var buf: [64]u8 = undefined;
+        const got = try r.take(vt, try std.fmt.bufPrint(&buf, "\x1b]4;{d};?\x1b\\", .{i}));
+        const want = try std.fmt.bufPrint(
+            &buf,
+            "\x1b]4;{d};rgb:{x:0>2}{x:0>2}/1010/2020\x1b\\",
+            .{ i, i, i },
+        );
+        try std.testing.expectEqualStrings(want, got);
+    }
+    // Answering leaves the snapshot alone, and a program's own entry wins.
+    const after = try vt.snapshot(a);
+    defer after.deinit(a);
+    try std.testing.expectEqualSlices(u8, before.bytes, after.bytes);
+    try std.testing.expectEqualStrings(
+        "\x1b]4;2;rgb:abab/cdcd/efef\x07",
+        try r.take(vt, "\x1b]4;2;#abcdef\x07\x1b]4;2;?\x07"),
+    );
+    // Dropping the palette again: still the program's entry, not the rest.
+    vt.setQueryColors(.{});
+    try std.testing.expectEqualStrings(
+        "\x1b]4;2;rgb:abab/cdcd/efef\x07",
+        try r.take(vt, "\x1b]4;1;?;2;?\x07"),
+    );
+}
+
+test "OSC 21 queries for ANSI 0 to 15 are answered only from a query palette" {
+    var r: Replies = .{};
+    defer r.deinit();
+    var vt = try Vt.init(a, .{ .callbacks = .{ .context = &r, .write_pty = Replies.cb } });
+    defer vt.deinit();
+    // Without a palette: 0 to 15 are left out, other keys stay.
+    try std.testing.expectEqualStrings(
+        "\x1b]21;16=rgb:00/00/00\x1b\\",
+        try r.take(vt, "\x1b]21;1=?;16=?;15=?\x1b\\"),
+    );
+    try std.testing.expectEqualStrings("", try r.take(vt, "\x1b]21;0=?;7=?\x07"));
+    // A program's own entry is still answered.
+    try std.testing.expectEqualStrings(
+        "\x1b]21;2=rgb:ab/cd/ef\x07",
+        try r.take(vt, "\x1b]21;2=#abcdef\x07\x1b]21;1=?;2=?\x07"),
+    );
+    var palette: [16][3]u8 = @splat(.{ 0, 0, 0 });
+    palette[1] = .{ 0xcc, 0x10, 0x20 };
+    vt.setQueryColors(.{ .palette = palette });
+    try std.testing.expectEqualStrings(
+        "\x1b]21;1=rgb:cc/10/20;2=rgb:ab/cd/ef\x07",
+        try r.take(vt, "\x1b]21;1=?;2=?\x07"),
+    );
 }
 
 fn expectNoHostTables(replay: []const u8) !void {
@@ -369,11 +449,17 @@ test "vt replay writes the palette entries a program set, and no others" {
     defer src.deinit();
     // Entry 7 is set to the built-in default's value, and still counts: the
     // host's entry 7 can differ. Entry 9 is set and then reset.
-    try src.feed("\x1b]4;1;rgb:12/34/56\x07\x1b]4;200;#abcdef\x1b\\\x1b]4;7;rgb:c5/c8/c6\x07\x1b]4;9;red\x07\x1b]104;9\x07x");
+    try src.feed(
+        "\x1b]4;1;rgb:12/34/56\x07\x1b]4;200;#abcdef\x1b\\\x1b]4;7;rgb:c5/c8/c6\x07\x1b]4;9;red\x07\x1b]104;9\x07x",
+    );
     var replay = try src.vtSnapshot(a, .{});
     defer replay.deinit(a);
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, replay.bytes, "\x1b]4;"));
-    for ([_][]const u8{ "\x1b]4;1;rgb:12/34/56\x1b\\", "\x1b]4;7;rgb:c5/c8/c6\x1b\\", "\x1b]4;200;rgb:ab/cd/ef\x1b\\" }) |entry| {
+    for ([_][]const u8{
+        "\x1b]4;1;rgb:12/34/56\x1b\\",
+        "\x1b]4;7;rgb:c5/c8/c6\x1b\\",
+        "\x1b]4;200;rgb:ab/cd/ef\x1b\\",
+    }) |entry| {
         try std.testing.expect(std.mem.indexOf(u8, replay.bytes, entry) != null);
     }
     try std.testing.expect(std.mem.indexOf(u8, replay.bytes, "\x1b[3g") == null);

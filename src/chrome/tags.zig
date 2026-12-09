@@ -13,7 +13,8 @@ pub const Tag = struct { key: []const u8, value: []const u8 };
 /// `[a-z][a-z0-9_.-]{0,31}`
 pub fn validKey(key: []const u8) bool {
     if (key.len == 0 or key.len > 32 or !std.ascii.isLower(key[0])) return false;
-    for (key[1..]) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '_' or ch == '.' or ch == '-')) return false;
+    for (key[1..]) |ch| if (!(std.ascii.isLower(ch) or std.ascii.isDigit(ch) or ch == '_' or
+        ch == '.' or ch == '-')) return false;
     return true;
 }
 /// UTF-8 of `min`..`max` bytes with no C0/C1 control characters or DEL.
@@ -41,6 +42,15 @@ pub fn matches(have: []const Tag, when: []const Tag) bool {
 }
 
 const matchAll = matches;
+
+/// True when one pane's tags can match both filters: no key is in both with
+/// different values.
+pub fn compatible(x: []const Tag, y: []const Tag) bool {
+    for (x) |p| for (y) |q| {
+        if (eq(u8, p.key, q.key) and !eq(u8, p.value, q.value)) return false;
+    };
+    return true;
+}
 
 /// An owned tag map, sorted by key.
 pub const Tags = struct {
@@ -95,7 +105,8 @@ pub const Tags = struct {
     }
     pub fn same(self: *const Tags, other: *const Tags) bool {
         if (self.items.items.len != other.items.items.len) return false;
-        for (self.items.items, other.items.items) |x, y| if (!eq(u8, x.key, y.key) or !eq(u8, x.value, y.value)) return false;
+        for (self.items.items, other.items.items) |x, y| if (!eq(u8, x.key, y.key) or
+            !eq(u8, x.value, y.value)) return false;
         return true;
     }
     /// True when every `when` pair is present with the same value.
@@ -132,8 +143,14 @@ pub const Tags = struct {
 
 const testing = std.testing;
 test "tag syntax" {
-    try testing.expect(validKey("role") and validKey("a.b-c_9") and !validKey("Role") and !validKey("9a") and !validKey(&@as([33]u8, @splat('a'))));
-    try testing.expect(validValue("thread-7") and !validValue("") and !validValue("a\x1bb") and !validValue("\xc2\x85") and !validValue(&@as([129]u8, @splat('x'))));
+    try testing.expect(
+        validKey("role") and validKey("a.b-c_9") and !validKey("Role") and !validKey("9a") and
+            !validKey(&@as([33]u8, @splat('a'))),
+    );
+    try testing.expect(
+        validValue("thread-7") and !validValue("") and !validValue("a\x1bb") and
+            !validValue("\xc2\x85") and !validValue(&@as([129]u8, @splat('x'))),
+    );
 }
 test "tags stay sorted, read both wire shapes and match filters" {
     const a = testing.allocator;
@@ -150,16 +167,21 @@ test "tags stay sorted, read both wire shapes and match filters" {
     tags.remove(a, "group");
     try testing.expectEqual(@as(usize, 1), tags.len());
 
-    var parsed = try std.json.parseFromSlice(Value, a, "[{\"key\":\"owner\",\"value\":\"venom\"},{\"key\":\"role\",\"value\":\"agent\"}]", .{});
+    var parsed = try std.json.parseFromSlice(
+        Value,
+        a,
+        "[{\"key\":\"owner\",\"value\":\"app\"},{\"key\":\"role\",\"value\":\"agent\"}]",
+        .{},
+    );
     defer parsed.deinit();
     var have = try Tags.fromValue(a, parsed.value);
     defer have.deinit(a);
-    var w = try std.json.parseFromSlice(Value, a, "{\"owner\":\"venom\"}", .{});
+    var w = try std.json.parseFromSlice(Value, a, "{\"owner\":\"app\"}", .{});
     defer w.deinit();
     var when = try Tags.fromValue(a, w.value);
     defer when.deinit(a);
     try testing.expect(have.matches(when.slice()));
-    try when.put(a, "owner", "venom-os");
+    try when.put(a, "owner", "other-app");
     try testing.expect(!have.matches(when.slice()));
     var copy = try have.clone(a);
     defer copy.deinit(a);

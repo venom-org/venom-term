@@ -1,16 +1,16 @@
 //! The client-side environment rules for `exec` key binding
-//! targets, shared by every venomx client (`venomx attach`, venom-desk) so
+//! targets, shared by every venomx client (`venomx attach` and others) so
 //! their children get the same environment: the client's own, minus the
 //! venomx token and principal and any entry whose value
 //! carries a credential under the credential table below.
 //!
 //! The token-shaped pattern and the credential table live here (not in
-//! venomx) so both clients import one implementation; the venomx daemon's
+//! venomx) so every client imports one implementation; the venomx daemon's
 //! pane spawn environment re-exports them. Pure: no I/O, `std` only.
 const std = @import("std");
 const eq = std.mem.eql;
 
-/// One match of the venom token-shaped pattern
+/// One match of the token-shaped pattern
 /// `vnt1\.[a-z][a-z0-9-]{0,31}\.(owner|unknown|g[1-9][0-9]*)\.[A-Za-z0-9_-]{43}`.
 pub const Token = struct { start: usize, end: usize, tool: []const u8, owner: bool };
 
@@ -121,32 +121,38 @@ fn rep(comptime n: usize, comptime ch: []const u8) *const [n]u8 {
 const fake = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQ"; // 43 secret chars
 
 test "token-shaped substrings follow the token pattern" {
-    try testing.expect(containsToken("vnt1.venom.g7." ++ fake));
-    try testing.expect(containsToken("x vnt1.venom-desk.owner." ++ fake ++ " y"));
+    try testing.expect(containsToken("vnt1.app.g7." ++ fake));
+    try testing.expect(containsToken("x vnt1.other-app.owner." ++ fake ++ " y"));
     try testing.expect(containsToken("vnt1.venomx.unknown." ++ fake));
-    try testing.expect(!containsToken("vnt1.venom.g0." ++ fake));
-    try testing.expect(!containsToken("vnt1.Venom.g1." ++ fake));
-    try testing.expect(!containsToken("vnt1.venom.g1." ++ fake[0..42]));
+    try testing.expect(!containsToken("vnt1.app.g0." ++ fake));
+    try testing.expect(!containsToken("vnt1.App.g1." ++ fake));
+    try testing.expect(!containsToken("vnt1.app.g1." ++ fake[0..42]));
     try testing.expect(!containsToken("vnt1." ++ rep(33, "a") ++ ".g1." ++ fake));
     try testing.expect(containsToken("vnt1." ++ rep(32, "a") ++ ".g1." ++ fake));
     // A failed partial match does not hide a later real one.
-    try testing.expect(containsToken("vnt1.vnt1.venom.g2." ++ fake));
+    try testing.expect(containsToken("vnt1.vnt1.app.g2." ++ fake));
 }
 
 test "credential table" {
-    const venom = "vnt1.venom.g7." ++ fake;
+    const app = "vnt1.app.g7." ++ fake;
     try testing.expect(credential("GITHUB_TOKEN", "canary") == null);
-    try testing.expect(credential("VENOM_TOKEN", venom) == null);
-    try testing.expect(credential("VENOM_DESK_TOKEN", "vnt1.venom-desk.g2." ++ fake) == null);
-    try testing.expect(credential("VENOM_PRINCIPAL", "g7") == null);
-    try testing.expectEqualStrings("owner_credential", credential("VENOM_TOKEN", "@owner").?);
+    try testing.expect(credential("APP_TOKEN", app) == null);
+    try testing.expect(credential("OTHER_APP_TOKEN", "vnt1.other-app.g2." ++ fake) == null);
+    try testing.expect(credential("APP_PRINCIPAL", "g7") == null);
+    try testing.expectEqualStrings("owner_credential", credential("APP_TOKEN", "@owner").?);
     try testing.expect(credential("NOTE", "@owner") == null);
-    try testing.expectEqualStrings("owner_credential", credential("VENOM_TOKEN", "vnt1.venom.owner." ++ fake).?);
-    try testing.expectEqualStrings("owner_credential", credential("NOTE", "prefix vnt1.venom-desk.owner." ++ fake).?);
+    try testing.expectEqualStrings(
+        "owner_credential",
+        credential("APP_TOKEN", "vnt1.app.owner." ++ fake).?,
+    );
+    try testing.expectEqualStrings(
+        "owner_credential",
+        credential("NOTE", "prefix vnt1.other-app.owner." ++ fake).?,
+    );
     try testing.expectEqualStrings("credential", credential("OTHER", "vnt1.venomx.g3." ++ fake).?);
-    try testing.expectEqualStrings("credential", credential("VENOM_DESK_TOKEN", venom).?);
-    try testing.expectEqualStrings("credential", credential("VENOM_TOKEN", venom ++ " trailing").?);
-    try testing.expectEqualStrings("credential", credential("VENOM_TOKEN", venom ++ venom).?);
+    try testing.expectEqualStrings("credential", credential("OTHER_APP_TOKEN", app).?);
+    try testing.expectEqualStrings("credential", credential("APP_TOKEN", app ++ " trailing").?);
+    try testing.expectEqualStrings("credential", credential("APP_TOKEN", app ++ app).?);
 }
 
 test "exec children: no venomx token, principal or credential" {
@@ -155,17 +161,24 @@ test "exec children: no venomx token, principal or credential" {
     try testing.expect(withheld("VENOMX_PRINCIPAL=g3"));
     try testing.expect(withheld("OTHER_TOKEN=@owner"));
     try testing.expect(withheld("NOTE=prefix vnt1.venomx.g7." ++ fake));
-    try testing.expect(withheld("VENOM_TOKEN=vnt1.venom.owner." ++ fake));
+    try testing.expect(withheld("APP_TOKEN=vnt1.app.owner." ++ fake));
     try testing.expect(withheld("NOEQUALS"));
     try testing.expect(!withheld("HOME=/home/x"));
     try testing.expect(!withheld("VENOMX_PANE=p3"));
     try testing.expect(!withheld("VENOMX_SOCKET=/run/venomx.sock"));
     // A tool's own token under its own variable stays: the child calls
     // that tool under its rules.
-    try testing.expect(!withheld("VENOM_TOKEN=vnt1.venom.g7." ++ fake));
+    try testing.expect(!withheld("APP_TOKEN=vnt1.app.g7." ++ fake));
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const env = try childEnviron(arena.allocator(), &.{ "HOME=/h", "VENOMX_TOKEN=vnt1.venomx.g1." ++ fake, "VENOMX_PRINCIPAL=g1", "NOTE=x vnt1.venomx.g1." ++ fake, "VENOMX_PANE=p1", "PATH=/bin" });
+    const env = try childEnviron(arena.allocator(), &.{
+        "HOME=/h",
+        "VENOMX_TOKEN=vnt1.venomx.g1." ++ fake,
+        "VENOMX_PRINCIPAL=g1",
+        "NOTE=x vnt1.venomx.g1." ++ fake,
+        "VENOMX_PANE=p1",
+        "PATH=/bin",
+    });
     try testing.expectEqual(@as(usize, 3), env.len);
     try testing.expectEqualStrings("HOME=/h", env[0]);
     try testing.expectEqualStrings("VENOMX_PANE=p1", env[1]);

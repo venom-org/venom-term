@@ -10,6 +10,9 @@ pub fn main() !void {
     defer s.deinit();
     try s.attach(null);
     try s.handle(ps.Kind.attached, "{\"source\":\"venomx/x\",\"format\":\"vt\",\"input\":false}");
-    try s.handle(ps.Kind.ready, "{\"snap\":1,\"epoch\":0,\"oldest\":0,\"top\":0,\"active\":0,\"cols\":10,\"rows\":3,\"offset\":0}");
+    try s.handle(
+        ps.Kind.ready,
+        "{\"snap\":1,\"epoch\":0,\"oldest\":0,\"top\":0,\"active\":0,\"cols\":10,\"rows\":3,\"offset\":0}",
+    );
     if (s.phase != .live or s.vt == null) return error.NotLive;
 }

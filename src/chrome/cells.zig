@@ -84,9 +84,19 @@ fn modifierBase(cp: u21) bool {
 }
 
 fn joinable(cp: u21, vs16: bool) bool {
-    if (cp >= 0x1f000 and cp < 0x1f300 and !contains(cp, &.{ .{ 0x1f004, 0x1f004 }, .{ 0x1f0cf, 0x1f0cf }, .{ 0x1f18e, 0x1f18e }, .{ 0x1f191, 0x1f19a } })) return false;
+    if (cp >= 0x1f000 and cp < 0x1f300 and !contains(cp, &.{
+        .{ 0x1f004, 0x1f004 },
+        .{ 0x1f0cf, 0x1f0cf },
+        .{ 0x1f18e, 0x1f18e },
+        .{ 0x1f191, 0x1f19a },
+    })) return false;
     // Wide but not pictographic (old symbols, arrows) in the emoji blocks.
-    if (contains(cp, &.{ .{ 0x1f7da, 0x1f7da }, .{ 0x1f900, 0x1f90b }, .{ 0x1f93b, 0x1f93b }, .{ 0x1f946, 0x1f946 } })) return false;
+    if (contains(cp, &.{
+        .{ 0x1f7da, 0x1f7da },
+        .{ 0x1f900, 0x1f90b },
+        .{ 0x1f93b, 0x1f93b },
+        .{ 0x1f946, 0x1f946 },
+    })) return false;
     return isEmoji(cp) and (vs16 or baseWidth(cp) == 2);
 }
 
@@ -128,9 +138,17 @@ pub const Iterator = struct {
     pos: usize = 0,
 
     fn peek(self: *const Iterator) struct { cp: u21, len: usize, ok: bool } {
-        const len = std.unicode.utf8ByteSequenceLength(self.text[self.pos]) catch return .{ .cp = 0xfffd, .len = 1, .ok = false };
+        const len = std.unicode.utf8ByteSequenceLength(self.text[self.pos]) catch return .{
+            .cp = 0xfffd,
+            .len = 1,
+            .ok = false,
+        };
         if (self.pos + len > self.text.len) return .{ .cp = 0xfffd, .len = 1, .ok = false };
-        const cp = std.unicode.utf8Decode(self.text[self.pos..][0..len]) catch return .{ .cp = 0xfffd, .len = 1, .ok = false };
+        const cp = std.unicode.utf8Decode(self.text[self.pos..][0..len]) catch return .{
+            .cp = 0xfffd,
+            .len = 1,
+            .ok = false,
+        };
         return .{ .cp = cp, .len = len, .ok = true };
     }
 
@@ -141,7 +159,12 @@ pub const Iterator = struct {
         self.pos += first.len;
         if (!first.ok) return .{ .text = self.text[start..self.pos], .width = 1, .invalid = true };
         // A modifier or VS16 with nothing to attach to is a 2-cell glyph.
-        var w: usize = if (first.cp == 0xfe0e) 1 else if (first.cp == 0xfe0f or (first.cp >= 0x1f3fb and first.cp <= 0x1f3ff)) 2 else baseWidth(first.cp);
+        var w: usize = if (first.cp == 0xfe0e)
+            1
+        else if (first.cp == 0xfe0f or (first.cp >= 0x1f3fb and first.cp <= 0x1f3ff))
+            2
+        else
+            baseWidth(first.cp);
         var regional = first.cp >= 0x1f1e6 and first.cp <= 0x1f1ff;
         // ZWJ joins only after an emoji that is wide by itself or got VS16;
         // vaxis splits after other pictographs, and so must we or we undercount.
@@ -191,7 +214,26 @@ fn cellsOf(text: []const u8) usize {
     return total;
 }
 test "more wide ranges" {
-    for ([_]u21{ 0x1f7e0, 0x1f7eb, 0x1f7f0, 0x1f7da, 0x1f6d9, 0x1f1ae, 0x1f260, 0x1f265, 0x2630, 0x2637, 0x268a, 0x268f, 0x18e00, 0x191d2, 0x1d300, 0x1d376, 0x302e, 0x302f }) |cp| {
+    for ([_]u21{
+        0x1f7e0,
+        0x1f7eb,
+        0x1f7f0,
+        0x1f7da,
+        0x1f6d9,
+        0x1f1ae,
+        0x1f260,
+        0x1f265,
+        0x2630,
+        0x2637,
+        0x268a,
+        0x268f,
+        0x18e00,
+        0x191d2,
+        0x1d300,
+        0x1d376,
+        0x302e,
+        0x302f,
+    }) |cp| {
         var buf: [4]u8 = undefined;
         const n = std.unicode.utf8Encode(cp, &buf) catch unreachable;
         try testing.expectEqual(@as(usize, 2), cellsOf(buf[0..n]));

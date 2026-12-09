@@ -16,7 +16,12 @@ const std = @import("std");
 const term = @import("venom-term");
 const posix = std.posix;
 
-extern "c" fn forkpty(master: *c_int, name: ?[*]u8, termp: ?*const posix.termios, winp: ?*const posix.winsize) c_int;
+extern "c" fn forkpty(
+    master: *c_int,
+    name: ?[*]u8,
+    termp: ?*const posix.termios,
+    winp: ?*const posix.winsize,
+) c_int;
 extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
@@ -96,9 +101,20 @@ fn onWritePty(ctx: ?*anyopaque, bytes: []const u8) void {
 
 fn onProgramStatus(ctx: ?*anyopaque, r: term.Vt.ProgramStatus) void {
     const pane: *Pane = @ptrCast(@alignCast(ctx.?));
-    pane.app.note("osc7501 pane={s} state={t} kind={t} progress={?d} id=\"{f}\" app=\"{f}\" title=\"{f}\" message=\"{f}\"", .{
-        pane.name, r.state, r.kind, r.progress, std.zig.fmtString(r.id), std.zig.fmtString(r.app), std.zig.fmtString(r.title), std.zig.fmtString(r.message),
-    });
+    pane.app.note(
+        "osc7501 pane={s} state={t} kind={t} progress={?d} " ++
+            "id=\"{f}\" app=\"{f}\" title=\"{f}\" message=\"{f}\"",
+        .{
+            pane.name,
+            r.state,
+            r.kind,
+            r.progress,
+            std.zig.fmtString(r.id),
+            std.zig.fmtString(r.app),
+            std.zig.fmtString(r.title),
+            std.zig.fmtString(r.message),
+        },
+    );
 }
 
 fn onSemanticPrompt(ctx: ?*anyopaque, e: term.Vt.SemanticPrompt) void {
@@ -154,7 +170,12 @@ fn windowSize(fd: posix.fd_t) struct { cols: u16, rows: u16 } {
 }
 
 fn setPtySize(fd: posix.fd_t, inner: term.Region) void {
-    const ws: posix.winsize = .{ .row = inner.height, .col = inner.width, .xpixel = 0, .ypixel = 0 };
+    const ws: posix.winsize = .{
+        .row = inner.height,
+        .col = inner.width,
+        .xpixel = 0,
+        .ypixel = 0,
+    };
     _ = std.c.ioctl(fd, ioctlRequest(posix.T.IOCSWINSZ), @intFromPtr(&ws));
 }
 
@@ -165,11 +186,19 @@ fn layout(cols: u16, rows: u16, index: usize) Box {
     const x: u16 = if (index == 0) 0 else left;
     const width: u16 = if (index == 0) left else @max(cols -| left, 3);
     const outer: term.Region = .{ .x = x, .y = 0, .width = width, .height = height };
-    return .{ .outer = outer, .inner = .{ .x = x + 1, .y = 1, .width = width - 2, .height = @max(height, 3) - 2 } };
+    return .{
+        .outer = outer,
+        .inner = .{ .x = x + 1, .y = 1, .width = width - 2, .height = @max(height, 3) - 2 },
+    };
 }
 
 fn spawn(pane: *Pane, shell: [:0]const u8) !void {
-    const ws: posix.winsize = .{ .row = pane.box.inner.height, .col = pane.box.inner.width, .xpixel = 0, .ypixel = 0 };
+    const ws: posix.winsize = .{
+        .row = pane.box.inner.height,
+        .col = pane.box.inner.width,
+        .xpixel = 0,
+        .ypixel = 0,
+    };
     var master: c_int = -1;
     const pid = forkpty(&master, null, null, &ws);
     if (pid < 0) return error.ForkPtyFailed;
@@ -221,7 +250,9 @@ fn placeCursor(surface: *term.Surface, app: *const App) void {
     const pane = &app.panes[app.focus];
     const cur = pane.vt.cursor();
     const inner = pane.box.inner;
-    if (!pane.alive or !cur.visible or pane.view.top != null or cur.x >= inner.width or cur.y >= inner.height) {
+    if (!pane.alive or !cur.visible or pane.view.top != null or cur.x >= inner.width or
+        cur.y >= inner.height)
+    {
         surface.setCursor(null);
     } else surface.setCursor(.{ .x = inner.x + cur.x, .y = inner.y + cur.y });
 }
@@ -235,7 +266,11 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print("example-panes needs a terminal on stdin and stdout\n", .{});
         return error.NotATerminal;
     }
-    const shell = try init.arena.allocator().dupeSentinel(u8, init.environ_map.get("SHELL") orelse "/bin/sh", 0);
+    const shell = try init.arena.allocator().dupeSentinel(
+        u8,
+        init.environ_map.get("SHELL") orelse "/bin/sh",
+        0,
+    );
 
     var app: App = .{ .io = io, .log_stderr = !try std.Io.File.stderr().isTty(io) };
     app.panes = .{ .{ .app = &app, .name = "left" }, .{ .app = &app, .name = "right" } };
@@ -253,7 +288,12 @@ pub fn main(init: std.process.Init) !void {
         pane.vt = try term.Vt.init(gpa, .{
             .cols = pane.box.inner.width,
             .rows = pane.box.inner.height,
-            .callbacks = .{ .context = pane, .write_pty = onWritePty, .program_status = onProgramStatus, .semantic_prompt = onSemanticPrompt },
+            .callbacks = .{
+                .context = pane,
+                .write_pty = onWritePty,
+                .program_status = onProgramStatus,
+                .semantic_prompt = onSemanticPrompt,
+            },
         });
         vts += 1;
     }
@@ -267,7 +307,11 @@ pub fn main(init: std.process.Init) !void {
     for (&app.panes) |*pane| try spawn(pane, shell);
 
     if (std.c.pipe2(&winch_pipe, .{ .NONBLOCK = true, .CLOEXEC = true }) != 0) return error.PipeFailed;
-    var act: posix.Sigaction = .{ .handler = .{ .handler = onWinch }, .mask = posix.sigemptyset(), .flags = posix.SA.RESTART };
+    var act: posix.Sigaction = .{
+        .handler = .{ .handler = onWinch },
+        .mask = posix.sigemptyset(),
+        .flags = posix.SA.RESTART,
+    };
     posix.sigaction(.WINCH, &act, null);
 
     const saved = try makeRaw(posix.STDIN_FILENO);
@@ -279,11 +323,16 @@ pub fn main(init: std.process.Init) !void {
         out.flush() catch {};
         posix.tcsetattr(posix.STDIN_FILENO, .FLUSH, saved) catch {};
         var buf: [512]u8 = undefined;
-        const line = std.fmt.bufPrint(&buf, "stats frames={d} render_ms={d:.3} presented_bytes={d} left_fed={d} left_feed_ms={d:.3} right_fed={d} right_feed_ms={d:.3}\n", .{
-            app.frames,               ms(app.render_ns),        app.presented_bytes,
-            app.panes[0].fed_bytes,   ms(app.panes[0].feed_ns), app.panes[1].fed_bytes,
-            ms(app.panes[1].feed_ns),
-        }) catch "stats unavailable\n";
+        const line = std.fmt.bufPrint(
+            &buf,
+            "stats frames={d} render_ms={d:.3} presented_bytes={d} left_fed={d} " ++
+                "left_feed_ms={d:.3} right_fed={d} right_feed_ms={d:.3}\n",
+            .{
+                app.frames,               ms(app.render_ns),        app.presented_bytes,
+                app.panes[0].fed_bytes,   ms(app.panes[0].feed_ns), app.panes[1].fed_bytes,
+                ms(app.panes[1].feed_ns),
+            },
+        ) catch "stats unavailable\n";
         writeAll(posix.STDERR_FILENO, line);
     }
     try run(gpa, &app, &surface, init.environ_map, out);
@@ -293,7 +342,13 @@ fn ms(ns: i96) f64 {
     return @as(f64, @floatFromInt(ns)) / std.time.ns_per_ms;
 }
 
-fn run(gpa: std.mem.Allocator, app: *App, surface: *term.Surface, env: *std.process.Environ.Map, out: *std.Io.Writer) !void {
+fn run(
+    gpa: std.mem.Allocator,
+    app: *App,
+    surface: *term.Surface,
+    env: *std.process.Environ.Map,
+    out: *std.Io.Writer,
+) !void {
     const io = app.io;
     var input: term.Input = .{};
     var in_buf: [4096]u8 = undefined;
@@ -312,7 +367,10 @@ fn run(gpa: std.mem.Allocator, app: *App, surface: *term.Surface, env: *std.proc
     };
     while (true) {
         const dirty = full or app.status_dirty or app.panes[0].dirty or app.panes[1].dirty;
-        const timeout: i32 = if (!dirty) -1 else @intCast(@max(0, @divFloor(next_frame - now(io) + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
+        const timeout: i32 = if (!dirty) -1 else @intCast(@max(
+            0,
+            @divFloor(next_frame - now(io) + std.time.ns_per_ms - 1, std.time.ns_per_ms),
+        ));
         _ = try posix.poll(&fds, timeout);
 
         if (fds[1].revents != 0) {
@@ -350,7 +408,9 @@ fn run(gpa: std.mem.Allocator, app: *App, surface: *term.Surface, env: *std.proc
                     prefix = false;
                     if (key) |k| {
                         if (k.codepoint == 'q') return;
-                        if (k.codepoint == 'o' or k.codepoint == @backingInt(term.Input.NamedKey.tab)) {
+                        if (k.codepoint == 'o' or
+                            k.codepoint == @backingInt(term.Input.NamedKey.tab))
+                        {
                             app.focus = 1 - app.focus;
                             full = true;
                         } else if (k.codepoint == 'a' and k.mods.ctrl) {

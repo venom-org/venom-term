@@ -9,6 +9,7 @@ const theme_mod = @import("theme.zig");
 const Theme = theme_mod.Theme;
 const Role = theme_mod.Role;
 const Style = types.Style;
+const testing = @import("testing.zig");
 
 /// A run of text in one theme role. `style`, when set, is overlaid on the
 /// role's style (for example `.{ .bold = true }` for unread rows).
@@ -72,6 +73,20 @@ pub fn width(str: []const u8) usize {
     return total;
 }
 
+/// The longest prefix of `str` that fits in `cells` columns, cut between
+/// graphemes.
+pub fn fitPrefix(str: []const u8, cells: usize) []const u8 {
+    var used: usize = 0;
+    var end: usize = 0;
+    while (end < str.len) {
+        const next = nextGrapheme(str, end);
+        used += graphemeWidth(str[end..next]);
+        if (used > cells) break;
+        end = next;
+    }
+    return str[0..end];
+}
+
 pub fn spansWidth(spans: []const Span) usize {
     var total: usize = 0;
     for (spans) |s| total += width(s.text);
@@ -108,7 +123,14 @@ const Walker = struct {
     span: usize = 0,
     byte: usize = 0,
 
-    const G = struct { span: usize, start: usize, end: usize, bytes: []const u8, width: u16, kind: Kind };
+    const G = struct {
+        span: usize,
+        start: usize,
+        end: usize,
+        bytes: []const u8,
+        width: u16,
+        kind: Kind,
+    };
 
     fn peek(self: *Walker) ?G {
         while (self.span < self.spans.len and self.byte >= self.spans[self.span].text.len) {
@@ -119,7 +141,14 @@ const Walker = struct {
         const str = self.spans[self.span].text;
         const end = nextGrapheme(str, self.byte);
         const bytes = str[self.byte..end];
-        return .{ .span = self.span, .start = self.byte, .end = end, .bytes = bytes, .width = graphemeWidth(bytes), .kind = kind(bytes) };
+        return .{
+            .span = self.span,
+            .start = self.byte,
+            .end = end,
+            .bytes = bytes,
+            .width = graphemeWidth(bytes),
+            .kind = kind(bytes),
+        };
     }
     fn advance(self: *Walker, g: G) void {
         self.span = g.span;
@@ -144,7 +173,11 @@ const Builder = struct {
                 return;
             }
         }
-        try segs.append(self.gpa, .{ .span = @intCast(g.span), .start = @intCast(g.start), .end = @intCast(g.end) });
+        try segs.append(self.gpa, .{
+            .span = @intCast(g.span),
+            .start = @intCast(g.start),
+            .end = @intCast(g.end),
+        });
         self.col += g.width;
     }
     /// Drops spaces at the end of the line, before a soft break.
@@ -153,7 +186,9 @@ const Builder = struct {
         while (segs.items.len > self.seg_start) {
             const last = &segs.items[segs.items.len - 1];
             const str = self.spans[last.span].text;
-            while (last.end > last.start and (str[last.end - 1] == ' ' or str[last.end - 1] == '\t')) {
+            while (last.end > last.start and
+                (str[last.end - 1] == ' ' or str[last.end - 1] == '\t'))
+            {
                 last.end -= 1;
                 self.col -= 1;
             }
@@ -162,7 +197,11 @@ const Builder = struct {
         }
     }
     fn finish(self: *Builder) !void {
-        try self.out.lines.append(self.gpa, .{ .seg_start = self.seg_start, .seg_end = @intCast(self.out.segments.items.len), .width = self.col });
+        try self.out.lines.append(self.gpa, .{
+            .seg_start = self.seg_start,
+            .seg_end = @intCast(self.out.segments.items.len),
+            .width = self.col,
+        });
         self.seg_start = @intCast(self.out.segments.items.len);
         self.col = 0;
     }
@@ -176,7 +215,12 @@ pub fn wrap(gpa: std.mem.Allocator, out: *Wrapped, spans: []const Span, max_widt
     const w = @max(max_width, 1);
     const first_line = out.lines.items.len;
     var walker: Walker = .{ .spans = spans };
-    var b: Builder = .{ .gpa = gpa, .spans = spans, .out = out, .seg_start = @intCast(out.segments.items.len) };
+    var b: Builder = .{
+        .gpa = gpa,
+        .spans = spans,
+        .out = out,
+        .seg_start = @intCast(out.segments.items.len),
+    };
     var soft = false; // the current line started at a soft break
     while (walker.peek()) |g| {
         switch (g.kind) {
@@ -224,7 +268,8 @@ pub fn wrap(gpa: std.mem.Allocator, out: *Wrapped, spans: []const Span, max_widt
             },
         }
     }
-    if (b.col > 0 or out.lines.items.len == first_line or out.segments.items.len > b.seg_start or endsWithNewline(spans))
+    if (b.col > 0 or out.lines.items.len == first_line or out.segments.items.len > b.seg_start or
+        endsWithNewline(spans))
         try b.finish();
 }
 
@@ -267,7 +312,15 @@ fn applyOverlay(style: Style, opts: DrawOptions) Style {
 
 /// Draws spans on one row from `x`, clipped to `max_width` columns.
 /// Newlines are not interpreted. Returns the columns used.
-pub fn drawSpans(surface: *Surface, x: u16, y: u16, max_width: u16, spans: []const Span, theme: *const Theme, opts: DrawOptions) !u16 {
+pub fn drawSpans(
+    surface: *Surface,
+    x: u16,
+    y: u16,
+    max_width: u16,
+    spans: []const Span,
+    theme: *const Theme,
+    opts: DrawOptions,
+) !u16 {
     if (y >= surface.height) return 0;
     const right: u32 = @min(@as(u32, x) + max_width, surface.width);
     const total = spansWidth(spans);
@@ -288,7 +341,10 @@ pub fn drawSpans(surface: *Surface, x: u16, y: u16, max_width: u16, spans: []con
         }
     }
     if (truncate) {
-        const style = applyOverlay(if (spans.len > 0) spans[spans.len - 1].resolve(theme) else theme.style(.normal), opts);
+        const style = applyOverlay(
+            if (spans.len > 0) spans[spans.len - 1].resolve(theme) else theme.style(.normal),
+            opts,
+        );
         if (col < right) {
             try surface.put(@intCast(col), y, .{ .text = "…", .style = style });
             col += 1;
@@ -301,12 +357,31 @@ pub fn drawSpans(surface: *Surface, x: u16, y: u16, max_width: u16, spans: []con
 }
 
 /// Draws a single string in a role; see `drawSpans`.
-pub fn drawText(surface: *Surface, x: u16, y: u16, max_width: u16, str: []const u8, role: Role, theme: *const Theme, opts: DrawOptions) !u16 {
+pub fn drawText(
+    surface: *Surface,
+    x: u16,
+    y: u16,
+    max_width: u16,
+    str: []const u8,
+    role: Role,
+    theme: *const Theme,
+    opts: DrawOptions,
+) !u16 {
     return drawSpans(surface, x, y, max_width, &.{.{ .text = str, .role = role }}, theme, opts);
 }
 
 /// Draws one wrapped line produced by `wrap` over the same spans.
-pub fn drawLine(surface: *Surface, x: u16, y: u16, max_width: u16, spans: []const Span, wrapped: *const Wrapped, line: Line, theme: *const Theme, opts: DrawOptions) !u16 {
+pub fn drawLine(
+    surface: *Surface,
+    x: u16,
+    y: u16,
+    max_width: u16,
+    spans: []const Span,
+    wrapped: *const Wrapped,
+    line: Line,
+    theme: *const Theme,
+    opts: DrawOptions,
+) !u16 {
     if (y >= surface.height) return 0;
     const right: u32 = @min(@as(u32, x) + max_width, surface.width);
     var col: u32 = x;
@@ -331,23 +406,12 @@ pub fn drawLine(surface: *Surface, x: u16, y: u16, max_width: u16, spans: []cons
     return @intCast(col - x);
 }
 
-/// Test helper: the text of one surface row, wide tails skipped, trailing
-/// blanks trimmed. Caller frees.
-pub fn rowText(gpa: std.mem.Allocator, surface: *const Surface, y: u16) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    for (0..surface.width) |x| {
-        const cell = surface.get(@intCast(x), y).?;
-        if (cell.width == 0) continue;
-        try out.appendSlice(gpa, if (cell.text.len == 0) " " else cell.text);
-    }
-    while (out.items.len > 0 and out.items[out.items.len - 1] == ' ') out.items.len -= 1;
-    return out.toOwnedSlice(gpa);
-}
-
 fn lineString(gpa: std.mem.Allocator, spans: []const Span, w: *const Wrapped, line: Line) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
-    for (w.lineSegments(line)) |seg| try out.appendSlice(gpa, spans[seg.span].text[seg.start..seg.end]);
+    for (w.lineSegments(line)) |seg| try out.appendSlice(
+        gpa,
+        spans[seg.span].text[seg.start..seg.end],
+    );
     return out.toOwnedSlice(gpa);
 }
 
@@ -386,9 +450,17 @@ test "word wrap breaks at spaces, drops break spaces and splits long words" {
 
 test "wrap crosses spans and keeps wide graphemes whole" {
     // "Edit" + " frame.zig": the word "frame.zig" is split across spans.
-    try expectWrap(&.{ .{ .text = "Edit fra", .role = .accent }, .{ .text = "me.zig" } }, 9, &.{ "Edit", "frame.zig" });
+    try expectWrap(
+        &.{ .{ .text = "Edit fra", .role = .accent }, .{ .text = "me.zig" } },
+        9,
+        &.{ "Edit", "frame.zig" },
+    );
     try expectWrap(&.{.{ .text = "界界界" }}, 5, &.{ "界界", "界" });
-    try expectWrap(&.{.{ .text = "e\xcc\x81e\xcc\x81e\xcc\x81" }}, 2, &.{ "e\xcc\x81e\xcc\x81", "e\xcc\x81" });
+    try expectWrap(
+        &.{.{ .text = "e\xcc\x81e\xcc\x81e\xcc\x81" }},
+        2,
+        &.{ "e\xcc\x81e\xcc\x81", "e\xcc\x81" },
+    );
     try expectWrap(&.{.{ .text = "a\x1bb\tc" }}, 10, &.{"ab\tc"});
 }
 
@@ -407,20 +479,43 @@ test "wrap appends: empty input gives one line after earlier lines too" {
     try std.testing.expectEqual(@as(u16, 5), wrapped.lines.items[4].width);
 }
 
+test "fitPrefix cuts between graphemes" {
+    const cases = [_]struct { str: []const u8, cells: usize, want: []const u8 }{
+        .{ .str = "hello", .cells = 3, .want = "hel" },
+        .{ .str = "hello", .cells = 9, .want = "hello" },
+        .{ .str = "hello", .cells = 0, .want = "" },
+        .{ .str = "a界b", .cells = 2, .want = "a" },
+        .{ .str = "a界b", .cells = 3, .want = "a界" },
+        .{ .str = "e\xcc\x81x", .cells = 1, .want = "e\xcc\x81" },
+    };
+    for (cases) |c| try std.testing.expectEqualStrings(c.want, fitPrefix(c.str, c.cells));
+}
+
 test "drawSpans clips, ellipsizes and fills" {
     const a = std.testing.allocator;
     var discard: std.Io.Writer.Discarding = .init(&.{});
     var surface = try Surface.init(a, 10, 2);
     defer surface.deinit(&discard.writer);
     const theme: Theme = .default;
-    const used = try drawText(&surface, 1, 0, 6, "hello world", .normal, &theme, .{ .ellipsis = true });
+    const used = try drawText(
+        &surface,
+        1,
+        0,
+        6,
+        "hello world",
+        .normal,
+        &theme,
+        .{ .ellipsis = true },
+    );
     try std.testing.expectEqual(@as(u16, 6), used);
-    const row = try rowText(a, &surface, 0);
+    const row = try testing.rowText(a, &surface, 0);
     defer a.free(row);
     try std.testing.expectEqualStrings(" hello…", row);
-    _ = try drawText(&surface, 0, 1, 3, "a界b", .accent, &theme, .{ .overlay = theme.style(.selection) });
+    _ = try drawText(&surface, 0, 1, 3, "a界b", .accent, &theme, .{
+        .overlay = theme.style(.selection),
+    });
     _ = try drawText(&surface, 5, 1, 4, "z", .normal, &theme, .{ .fill = theme.style(.selection) });
-    const row1 = try rowText(a, &surface, 1);
+    const row1 = try testing.rowText(a, &surface, 1);
     defer a.free(row1);
     try std.testing.expectEqualStrings("a界  z", row1);
     try std.testing.expectEqual(types.Color{ .index = 1 }, surface.get(1, 1).?.style.fg);

@@ -14,6 +14,7 @@ const Surface = @import("../surface.zig").Surface;
 const Theme = @import("theme.zig").Theme;
 const Role = @import("theme.zig").Role;
 const text = @import("text.zig");
+const testing = @import("testing.zig");
 const keys = @import("keys.zig");
 const Input = @import("types").Input;
 const Key = Input.Key;
@@ -102,7 +103,10 @@ pub const TextInput = struct {
     fn prevBoundary(self: *const TextInput, pos: usize) usize {
         if (pos == 0) return 0;
         const s = self.buf.items;
-        const line_start = if (std.mem.lastIndexOfScalar(u8, s[0..pos], '\n')) |nl| (if (nl + 1 == pos) nl else nl + 1) else 0;
+        const line_start = if (std.mem.lastIndexOfScalar(u8, s[0..pos], '\n')) |nl|
+            (if (nl + 1 == pos) nl else nl + 1)
+        else
+            0;
         return text.prevGrapheme(s, line_start, pos);
     }
     fn nextBoundary(self: *const TextInput, pos: usize) usize {
@@ -253,7 +257,9 @@ pub const TextInput = struct {
             const entry = try self.gpa.dupe(u8, out);
             errdefer self.gpa.free(entry);
             try self.history.append(self.gpa, entry);
-            if (self.history.items.len > @max(self.opts.history_limit, 1)) self.gpa.free(self.history.orderedRemove(0));
+            if (self.history.items.len > @max(self.opts.history_limit, 1)) self.gpa.free(
+                self.history.orderedRemove(0),
+            );
         }
         self.clear();
         self.draft.clearRetainingCapacity();
@@ -354,7 +360,12 @@ pub const TextInput = struct {
 
     /// Cell-wraps the buffer into rows of `w` columns (multi-line mode).
     /// Returns the cursor's row and column.
-    fn rows(self: *const TextInput, gpa: std.mem.Allocator, out: *std.ArrayList(Row), w: usize) !Pos {
+    fn rows(
+        self: *const TextInput,
+        gpa: std.mem.Allocator,
+        out: *std.ArrayList(Row),
+        w: usize,
+    ) !Pos {
         const s = self.buf.items;
         var start: usize = 0;
         var p: usize = 0;
@@ -394,7 +405,15 @@ pub const TextInput = struct {
         return cur;
     }
 
-    fn drawSlice(surface: *Surface, x: u16, y: u16, w: u16, bytes: []const u8, skip_cols: usize, theme: *const Theme) !void {
+    fn drawSlice(
+        surface: *Surface,
+        x: u16,
+        y: u16,
+        w: u16,
+        bytes: []const u8,
+        skip_cols: usize,
+        theme: *const Theme,
+    ) !void {
         var col: usize = 0;
         var cx: u32 = x;
         const right: u32 = @as(u32, x) + w;
@@ -424,7 +443,13 @@ pub const TextInput = struct {
     }
 
     /// Draws the input and, when focused, places the terminal cursor.
-    pub fn draw(self: *TextInput, surface: *Surface, region: Region, theme: *const Theme, focused: bool) !void {
+    pub fn draw(
+        self: *TextInput,
+        surface: *Surface,
+        region: Region,
+        theme: *const Theme,
+        focused: bool,
+    ) !void {
         if (region.width == 0 or region.height == 0) return;
         const pw: u16 = @intCast(@min(text.width(self.opts.prompt), region.width - 1));
         const x = region.x + pw;
@@ -433,8 +458,20 @@ pub const TextInput = struct {
             const y = region.y + @as(u16, @intCast(row));
             if (pw > 0) {
                 if (row == 0) {
-                    _ = try text.drawText(surface, region.x, y, pw, self.opts.prompt, .accent, theme, .{ .fill = theme.style(.normal) });
-                } else try surface.clear(.{ .x = region.x, .y = y, .width = pw, .height = 1 }, theme.style(.normal));
+                    _ = try text.drawText(
+                        surface,
+                        region.x,
+                        y,
+                        pw,
+                        self.opts.prompt,
+                        .accent,
+                        theme,
+                        .{ .fill = theme.style(.normal) },
+                    );
+                } else try surface.clear(
+                    .{ .x = region.x, .y = y, .width = pw, .height = 1 },
+                    theme.style(.normal),
+                );
             }
         }
         var cursor_pos: Surface.Cursor = .{ .x = x, .y = region.y };
@@ -443,8 +480,20 @@ pub const TextInput = struct {
             for (0..region.height) |row| {
                 const y = region.y + @as(u16, @intCast(row));
                 if (row == 0 and self.opts.placeholder.len > 0) {
-                    _ = try text.drawText(surface, x, y, w, self.opts.placeholder, .faint, theme, .{ .ellipsis = true, .fill = theme.style(.normal) });
-                } else try surface.clear(.{ .x = x, .y = y, .width = w, .height = 1 }, theme.style(.normal));
+                    _ = try text.drawText(
+                        surface,
+                        x,
+                        y,
+                        w,
+                        self.opts.placeholder,
+                        .faint,
+                        theme,
+                        .{ .ellipsis = true, .fill = theme.style(.normal) },
+                    );
+                } else try surface.clear(
+                    .{ .x = x, .y = y, .width = w, .height = 1 },
+                    theme.style(.normal),
+                );
             }
         } else if (!self.opts.multiline) {
             const col = text.width(self.buf.items[0..self.cursor]);
@@ -454,7 +503,10 @@ pub const TextInput = struct {
             // Don't leave empty space on the right when text was deleted.
             if (total + 1 < self.scroll + w) self.scroll = (total + 1) -| w;
             try drawSlice(surface, x, region.y, w, self.buf.items, self.scroll, theme);
-            for (1..region.height) |row| try surface.clear(.{ .x = x, .y = region.y + @as(u16, @intCast(row)), .width = w, .height = 1 }, theme.style(.normal));
+            for (1..region.height) |row| try surface.clear(
+                .{ .x = x, .y = region.y + @as(u16, @intCast(row)), .width = w, .height = 1 },
+                theme.style(.normal),
+            );
             cursor_pos = .{ .x = x + @as(u16, @intCast(col - self.scroll)), .y = region.y };
         } else {
             var list: std.ArrayList(Row) = .empty;
@@ -469,9 +521,15 @@ pub const TextInput = struct {
                 if (ri < list.items.len) {
                     const r = list.items[ri];
                     try drawSlice(surface, x, y, w, self.buf.items[r.start..r.end], 0, theme);
-                } else try surface.clear(.{ .x = x, .y = y, .width = w, .height = 1 }, theme.style(.normal));
+                } else try surface.clear(
+                    .{ .x = x, .y = y, .width = w, .height = 1 },
+                    theme.style(.normal),
+                );
             }
-            cursor_pos = .{ .x = x + @as(u16, @intCast(@min(cur.col, w - 1))), .y = region.y + @as(u16, @intCast(cur.row - self.scroll)) };
+            cursor_pos = .{
+                .x = x + @as(u16, @intCast(@min(cur.col, w - 1))),
+                .y = region.y + @as(u16, @intCast(cur.row - self.scroll)),
+            };
         }
         if (focused) surface.setCursor(cursor_pos);
     }
@@ -546,19 +604,19 @@ test "single-line input scrolls horizontally and places the cursor" {
     var in = TextInput.init(a, .{ .prompt = "› ", .placeholder = "Message the agent" });
     defer in.deinit();
     try in.draw(&surface, .{ .width = 10, .height = 1 }, &theme, true);
-    var row = try text.rowText(a, &surface, 0);
+    var row = try testing.rowText(a, &surface, 0);
     try std.testing.expectEqualStrings("› Message…", row);
     a.free(row);
     try std.testing.expect(surface.get(2, 0).?.style.dim);
     try in.setText("abcdefghijkl");
     try in.draw(&surface, .{ .width = 10, .height = 1 }, &theme, true);
-    row = try text.rowText(a, &surface, 0);
+    row = try testing.rowText(a, &surface, 0);
     try std.testing.expectEqualStrings("› fghijkl", row);
     a.free(row);
     try std.testing.expectEqual(Surface.Cursor{ .x = 9, .y = 0 }, surface.cursor.?);
     _ = try in.handleKey(keys.testNamed(.home));
     try in.draw(&surface, .{ .width = 10, .height = 1 }, &theme, true);
-    row = try text.rowText(a, &surface, 0);
+    row = try testing.rowText(a, &surface, 0);
     try std.testing.expectEqualStrings("› abcdefgh", row);
     a.free(row);
     try std.testing.expectEqual(Surface.Cursor{ .x = 2, .y = 0 }, surface.cursor.?);
@@ -580,8 +638,8 @@ test "multi-line input wraps, moves between lines and scrolls" {
     try std.testing.expectEqualStrings("abcdefgh\nxy", in.buf.items);
     try in.draw(&surface, .{ .width = 6, .height = 2 }, &theme, true);
     // Rows: "abcdef" "gh" "xy"; the cursor row is visible.
-    var r0 = try text.rowText(a, &surface, 0);
-    var r1 = try text.rowText(a, &surface, 1);
+    var r0 = try testing.rowText(a, &surface, 0);
+    var r1 = try testing.rowText(a, &surface, 1);
     try std.testing.expectEqualStrings("gh", r0);
     try std.testing.expectEqualStrings("xy", r1);
     a.free(r0);
@@ -591,8 +649,8 @@ test "multi-line input wraps, moves between lines and scrolls" {
     _ = try in.handleKey(keys.testNamed(.up));
     try std.testing.expectEqual(@as(usize, 2), in.cursor);
     try in.draw(&surface, .{ .width = 6, .height = 2 }, &theme, true);
-    r0 = try text.rowText(a, &surface, 0);
-    r1 = try text.rowText(a, &surface, 1);
+    r0 = try testing.rowText(a, &surface, 0);
+    r1 = try testing.rowText(a, &surface, 1);
     try std.testing.expectEqualStrings("abcdef", r0);
     try std.testing.expectEqualStrings("gh", r1);
     a.free(r0);
@@ -602,4 +660,106 @@ test "multi-line input wraps, moves between lines and scrolls" {
     _ = try in.handleKey(keys.testKey('e', .{ .ctrl = true }));
     _ = try in.handleKey(keys.testKey('k', .{ .ctrl = true }));
     try std.testing.expectEqualStrings("abcdefghxy", in.buf.items);
+}
+
+/// An input holding `marked` with the cursor at its `|`.
+fn marked(in: *TextInput, text_with_cursor: []const u8) !void {
+    const at = std.mem.indexOfScalar(u8, text_with_cursor, '|').?;
+    try in.setText(text_with_cursor[0..at]);
+    try in.insert(text_with_cursor[at + 1 ..]);
+    in.cursor = at;
+}
+
+test "handleKey: what each key does to the text and the cursor" {
+    const a = std.testing.allocator;
+    const k = keys.testKey;
+    const ctrl: Input.Modifiers = .{ .ctrl = true };
+    const alt: Input.Modifiers = .{ .alt = true };
+    const none: Input.Modifiers = .{};
+    const bs = @backingInt(NK.backspace);
+    const del = @backingInt(NK.delete);
+    const enter = @backingInt(NK.enter);
+    const left = @backingInt(NK.left);
+    const right = @backingInt(NK.right);
+    // The text before and after, `|` at the cursor.
+    const Case = struct { before: []const u8, key: Key, after: []const u8, want: ?Action };
+    const single = [_]Case{
+        .{ .before = "ab|cd", .key = k(del, none), .after = "ab|d", .want = .edited },
+        .{ .before = "ab|cd", .key = k(bs, none), .after = "a|cd", .want = .edited },
+        .{ .before = "foo bar|", .key = k(bs, alt), .after = "foo |", .want = .edited },
+        .{ .before = "foo bar|", .key = k(bs, ctrl), .after = "foo |", .want = .edited },
+        .{ .before = "foo bar|", .key = k(left, ctrl), .after = "foo |bar", .want = .moved },
+        .{ .before = "foo| bar", .key = k(right, ctrl), .after = "foo bar|", .want = .moved },
+        .{ .before = "foo bar|", .key = k(left, alt), .after = "foo |bar", .want = .moved },
+        .{ .before = "ab|cd", .key = k('a', ctrl), .after = "|abcd", .want = .moved },
+        .{ .before = "ab|cd", .key = k('e', ctrl), .after = "abcd|", .want = .moved },
+        .{ .before = "ab|cd", .key = k('b', ctrl), .after = "a|bcd", .want = .moved },
+        .{ .before = "ab|cd", .key = k('f', ctrl), .after = "abc|d", .want = .moved },
+        .{ .before = "ab|cd", .key = k('u', ctrl), .after = "|cd", .want = .edited },
+        .{ .before = "ab|cd", .key = k('k', ctrl), .after = "ab|", .want = .edited },
+        .{ .before = "ab|cd", .key = k('h', ctrl), .after = "a|cd", .want = .edited },
+        .{ .before = "ab|cd", .key = k('d', ctrl), .after = "ab|d", .want = .edited },
+        .{ .before = "foo bar|", .key = k('b', alt), .after = "foo |bar", .want = .moved },
+        .{ .before = "foo| bar", .key = k('f', alt), .after = "foo bar|", .want = .moved },
+        .{ .before = "|foo bar", .key = k('d', alt), .after = "| bar", .want = .edited },
+        .{ .before = "ab|", .key = k('x', none), .after = "abx|", .want = .edited },
+        // Keys the input leaves to the caller change nothing.
+        .{ .before = "ab|", .key = k('x', ctrl), .after = "ab|", .want = null },
+        .{ .before = "ab|", .key = k('x', alt), .after = "ab|", .want = null },
+        .{ .before = "ab|", .key = k('a', .{ .super = true }), .after = "ab|", .want = null },
+        .{ .before = "ab|", .key = k(@backingInt(NK.escape), none), .after = "ab|", .want = null },
+        .{ .before = "ab|", .key = k(0xd800, none), .after = "ab|", .want = null },
+        .{ .before = "ab|", .key = k(enter, ctrl), .after = "ab|", .want = null },
+        // Ctrl-J and Alt+Enter break the line only in a multi-line input.
+        .{ .before = "ab|", .key = k('j', ctrl), .after = "ab|", .want = null },
+        .{ .before = "ab|", .key = k(enter, alt), .after = "ab|", .want = null },
+    };
+    const multi = [_]Case{
+        .{ .before = "ab|", .key = k('j', ctrl), .after = "ab\n|", .want = .edited },
+        .{ .before = "ab|", .key = k(enter, alt), .after = "ab\n|", .want = .edited },
+        // At a line break: keys stop at it or join the lines.
+        .{ .before = "ab\n|cd", .key = k(bs, none), .after = "ab|cd", .want = .edited },
+        .{ .before = "ab\ncd|", .key = k('u', ctrl), .after = "ab\n|", .want = .edited },
+        .{ .before = "ab|\ncd", .key = k('d', ctrl), .after = "ab|cd", .want = .edited },
+    };
+    for ([_][]const Case{ &single, &multi }, [_]bool{ false, true }) |cases, multiline| {
+        for (cases) |case| {
+            errdefer std.debug.print("case \"{s}\"\n", .{case.before});
+            var in = TextInput.init(a, .{ .multiline = multiline });
+            defer in.deinit();
+            try marked(&in, case.before);
+            try std.testing.expectEqual(case.want, try in.handleKey(case.key));
+            var want = TextInput.init(a, .{ .multiline = multiline });
+            defer want.deinit();
+            try marked(&want, case.after);
+            try std.testing.expectEqualStrings(want.value(), in.value());
+            try std.testing.expectEqual(want.cursor, in.cursor);
+        }
+    }
+}
+
+test "history keeps history_limit entries and skips empty and repeated submits" {
+    const a = std.testing.allocator;
+    var in = TextInput.init(a, .{ .history_limit = 2 });
+    defer in.deinit();
+    for ([_][]const u8{ "one", "two", "two", "", "one" }) |line| {
+        try in.setText(line);
+        a.free(try in.submit());
+    }
+    // Kept: "two" then "one". Ctrl-P/N walk them and come back to the draft.
+    try typeText(&in, "draft");
+    const ctrl_p = keys.testKey('p', .{ .ctrl = true });
+    const ctrl_n = keys.testKey('n', .{ .ctrl = true });
+    const steps = [_]struct { key: Key, want: ?Action, text: []const u8 }{
+        .{ .key = ctrl_p, .want = .moved, .text = "one" },
+        .{ .key = ctrl_p, .want = .moved, .text = "two" },
+        .{ .key = ctrl_p, .want = null, .text = "two" },
+        .{ .key = ctrl_n, .want = .moved, .text = "one" },
+        .{ .key = ctrl_n, .want = .moved, .text = "draft" },
+        .{ .key = ctrl_n, .want = null, .text = "draft" },
+    };
+    for (steps) |step| {
+        try std.testing.expectEqual(step.want, try in.handleKey(step.key));
+        try std.testing.expectEqualStrings(step.text, in.value());
+    }
 }

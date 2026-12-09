@@ -1,6 +1,6 @@
 # venom-term API v0
 
-Zig 0.17.0. The pins in the README define the backend and snapshot versions.
+Zig 0.17.1 (`.zigversion`). The pins in the README define the backend and snapshot versions.
 Products import only venom-term modules and use Venom types. No Ghostty or
 libvaxis handle, cell, event, or writer type is required by the public API.
 The normal Zig standard-library allocator, I/O, and writer types are shared.
@@ -12,8 +12,9 @@ const term = b.dependency("venom_term", .{ .target = target, .optimize = optimiz
 app.addImport("venom-term", term.module("venom-term"));
 ```
 
-The full module exports `Surface`, `Input`, `Vt`, `VtView`, `widgets`,
-`chrome`, `pane_stream`, `Cell`, `Style`, `Color`, and `Region`. A daemon requests only the headless module:
+The full module exports `Surface`, `Input`, `Host`, `Vt`, `VtView`, `widgets`,
+`theme`, `chrome`, `pane_stream`, `Cell`, `Style`, `Color`, and `Region`. A
+daemon requests only the headless module:
 
 ```zig
 const term = b.dependency("venom_term", .{
@@ -37,8 +38,6 @@ implementation stays at a stable address; moving the handle is allowed.
 
 Serialize **all** access to one Vt. It has no worker threads, timers, I/O,
 TTY, or automatic scheduling. Separate Vts can run on separate threads.
-Call `compress()` when idle; it performs one bounded compression step and
-returns whether another step remains. Callers decide when idle work runs.
 
 Surface also owns its cells and renderer. Do not copy it or edit its fields
 directly. `Surface.deinit(writer)` frees memory and writes libvaxis terminal
@@ -48,8 +47,10 @@ until deinit. Flush the caller's writer as appropriate for the transport.
 ## Vt: headless terminal
 
 Options select nonzero `cols`/`rows`, approximate `scrollback_lines`
-(default 10,000), nonzero `continuation_bytes` (default 1 MiB), and callbacks.
-The line limit is approximate because Ghostty prunes whole pages.
+(default 10,000), nonzero `continuation_bytes` (default 1 MiB), callbacks,
+`replies` and `cell`. The line limit is approximate because Ghostty prunes
+whole pages. Grapheme clustering (DEC mode 2027) is on in a new Vt and after a
+full reset (`grapheme_clustering_default`).
 
 - `feed(bytes)` feeds arbitrary PTY chunks, including partial UTF-8 and
   escape sequences. Ghostty validates untrusted VT input.
@@ -64,8 +65,25 @@ The line limit is approximate because Ghostty prunes whole pages.
   decoded. Callers must handle both forms. It is borrowed until the next
   mutation of that Vt (feed, resize, reset), so copy it to keep it. It is null
   when unset or cleared by an empty OSC 7.
+- `focusReports()` and `colorSchemeReports()` say whether the program turned
+  on focus reports (DEC mode 1004) or colour scheme reports (DEC mode 2031).
+  The host sends those reports (CSI I / CSI O, CSI ? 997 ; 1|2 n) itself; the
+  modes survive a snapshot and restore.
 - `size()` and `cursor()` return cell dimensions and cursor coordinates and
   visibility. Cursor coordinates are relative to the active area.
+- `cursorShape()` returns the DECSCUSR shape the program asked for (`kind`
+  `default`, `block`, `underline` or `bar`, and `blink`); `default` means
+  leave the host's own cursor. It folds row damage like `changes()`.
+- `syncOutput()` says whether the program is inside a synchronized-output
+  frame (DEC mode 2026), so a renderer can keep the last picture until it ends.
+- `setReplies(.{ .xtversion, .terminfo_name, .color_scheme })` sets what the
+  terminal says about itself: the XTVERSION answer (at most 64 bytes; empty
+  keeps libghostty's), the XTGETTCAP `TN` answer (the `TERM` the embedder
+  sets; empty gives none) and the `CSI ? 996 n` answer (null ignores it). Like
+  the query colours, replies are local and not kept in a snapshot.
+- `setCellSize(.{ .width, .height })` sets one cell's size in pixels without
+  changing the grid, for XTWINOPS and mode 2048 size reports; `cellSize()`
+  reads it. Zero means unknown.
 - `rows()` returns `{epoch, oldest, end, active}`. The retained interval is
   `[oldest,end)`; `active` is the absolute row of the active area's first row.
 - `readCell(allocator, epoch, row, col)` returns a Cell with allocated UTF-8
@@ -77,6 +95,10 @@ The line limit is approximate because Ghostty prunes whole pages.
 - `readCellBuf(&buf, epoch, row, col)` is readCell without allocating: the
   text borrows a caller `Vt.CellBuffer`. It returns null for a grapheme too
   long for the buffer; read that cell with readCell.
+- `readLink(&buf, epoch, row, col)` returns a cell's OSC 8 hyperlink URI,
+  borrowing a `Vt.LinkBuffer`; empty for no link, a URI longer than the
+  buffer, or one holding a control character. `rowHasLinks(epoch, row)` says
+  whether a row may hold links at all, so rows without them skip `readLink`.
 - `changes()` returns `{generation, rows}`: for each active row, the
   generation in which it last changed. Rows that moved (scrolling) count as
   changed. It folds libghostty-vt's render-state row damage, creating that
@@ -175,7 +197,8 @@ moves on.
 **Decode (emulating client).**
 
 ```zig
-var dec = try Vt.Decoder.init(gpa, .{}); // no write_pty: an emulating client never answers terminal queries
+// No write_pty: an emulating client never answers terminal queries.
+var dec = try Vt.Decoder.init(gpa, .{});
 errdefer dec.deinit();
 try dec.feedPrefix(snapshot_chunk);      // for each SNAPSHOT frame
 var vt = try dec.ready(ready_frame);     // consumes dec; paint now
@@ -259,7 +282,7 @@ A row of printable ASCII costs about 0.3 µs to export and other text about
 guess. A row holding a DEL is read cell by cell at about 55 µs for 200 columns.
 See [exportPlain cost](plain-export-cost.md) and [non-ASCII rows](plain-export-non-ascii.md).
 
-`Vt.fromPlain(allocator, text, options)` creates a fresh reset Vt of that
+`Vt.fromPlainReport(allocator, text, options)` returns `vt`, a fresh reset Vt of that
 size with the rows as literal cells: default styles, primary screen, cursor
 home, autowrap on, row epoch 1 with `oldest = 0`. Before allocating anything
 it rejects (`InvalidValue`) invalid UTF-8, any C0, DEL or C1 character (so
@@ -271,6 +294,9 @@ own line moves with autowrap off, so saved text cannot form an escape
 sequence, query reply or OSC observation. Each row must read back
 identically; a row too wide for `cols` or starting with a combining mark is
 rejected. `options.callbacks` is installed only after hydration succeeds.
+`cut_rows` counts the rows kept cut at the last column because no single
+layout rebuilt them (zero for text from a pane that never switched mode 2027
+midway through a row).
 A failure frees everything. Streaming snapshots, history backfill and `vt`
 replay of a hydrated Vt work as for any other Vt.
 
@@ -284,6 +310,8 @@ Callbacks must not reenter any API on the same Vt.
 
 - `write_pty(context, bytes)` carries terminal query replies in stream order.
   Wire this to the pane's serialized PTY writer so terminal queries work.
+  Kitty graphics are off, so a graphics query gets no reply: a program that
+  sends it with DA1 sees only the DA1 reply and knows images are unsupported.
 - `program_status(context, report)` receives validated OSC 7501 observations:
   state, kind, optional progress, id, app, title, message. `failed` represents
   the protocol's `error` state; `clear` requests record removal.
@@ -299,18 +327,31 @@ Callbacks must not reenter any API on the same Vt.
 - `bell(context)` fires once per BEL (0x07) in program output. A BEL that
   terminates an OSC or DCS string is not a bell. Plain-text hydration and
   snapshot restore never ring it.
+- `notification(context, n)` receives an OSC 9 (`ESC ] 9 ; body`) or OSC 777
+  (`ESC ] 777 ; notify ; title ; body`) desktop notification: `title` (empty
+  for OSC 9) and `body`. OSC 9;4 is a progress report and does not fire it.
+  Plain-text hydration and snapshot restore never fire it.
+- `clipboard_write(context, .{ selection, data })` receives a clipboard
+  write: OSC 52 (`selection` from its letter: `c`, `p` or `s`; `data`
+  base64-decoded, empty to clear), OSC 1337 Copy, or the text of an OSC 5522
+  write. Only with it set does the DA1 reply claim OSC 52 (`?62;22;52c`,
+  else `?62;22c`).
+- `clipboard_read(context, .{ selection })` reports an OSC 52 read (`?`).
+  The Vt never answers it; the embedder may answer later through the PTY.
+  Without it a read is ignored. OSC 5522 reads are refused.
 
 Malformed supported sequences do not produce reports. Observations grant no
 capability and never invoke a verb. The product owns record lifetime, event
-conversion, grants, and JSON escaping. Clipboard and desktop effects are not
-registered. Restoring a snapshot installs the supplied local callbacks; it
-does not replay historical OSC observations.
+conversion, grants, and JSON escaping. Snapshot restore and `vt` replay never
+fire the clipboard callbacks. Restoring a snapshot installs the supplied local
+callbacks; it does not replay historical OSC observations.
 
 ## Surface: cells and writer presentation
 
 `Surface.init(allocator, width, height)` creates an owned cell grid.
-`put(x,y,cell)` copies text; `get(x,y)` borrows a cell until mutation/deinit.
-`Cell` has text, width and Style. `Color` is default, palette index, or RGB.
+`put(x,y,cell)` copies text and link; `get(x,y)` borrows a cell until
+mutation/deinit. `Cell` has text, width, Style and `link` (an OSC 8 URI, empty
+for none). `Color` is default, palette index, or RGB.
 Style supports foreground/background/underline colors, underline variants,
 bold, dim, italic, blink, reverse, invisible and strikethrough.
 
@@ -320,11 +361,19 @@ clips whole glyphs at the right edge, and owns its bytes. It does not wrap.
 The low-level put API expects one grapheme per cell and consistent widths:
 a wide head must have a following width-0 tail. Use text or VtView for
 automatic placement. Regions can be used directly for pane composition;
-border/list widgets are deferred until a consumer needs them.
+`widgets` draws boxes, lists and inputs into them.
+
+Cell content never fails a draw. In `put`, text that is not valid UTF-8 or
+holds CR, LF or ESC becomes U+FFFD (keeping its width), a cell wider than 2
+becomes U+FFFD of width 1, and a link holding a control character is dropped.
+In `text`, ill-formed UTF-8 becomes U+FFFD, and a grapheme holding CR, LF or
+ESC, or wider than 2, becomes U+FFFD of width 1. A cell read with `get` can be
+restyled and put back.
 
 `resize` preserves the overlapping rectangle and damages the full new grid.
-`damage` is the union of changed cells, or null. `setCursor(?{x,y})` selects
-the visible cursor; null hides it. A cursor change damages no cells but still
+`damage` is the union of changed cells, or null. `setCursor(?{x,y,shape})`
+selects the visible cursor and its DECSCUSR shape (default: the host's own);
+null hides it. A cursor change damages no cells but still
 makes the next present run. Only the client decides which pane owns the
 terminal cursor.
 
@@ -334,8 +383,15 @@ An unchanged surface skips rendering entirely and emits zero bytes. Only
 the damaged rectangle is rewritten into the renderer, so a one-cell change
 costs one cell. Damage is cleared after successful presentation. The renderer emits synchronized
 output framing. Use one Surface per client terminal and compose all pane
-regions into it. The caller owns raw mode, alternate screen, capability
-negotiation, input buffering, resize events, and transport lifecycle.
+regions into it. `setDepth(mode)` (default `truecolor`) names the colour
+depth of the terminal: present downsamples colours it cannot show (see
+`theme.Mode.downsample`) and leaves the stored cells as drawn.
+`setDefaults(.{ .fg, .bg })` gives the colours that cells with a `.default`
+fg or bg present as, so a product can own its ground; set both. Stored cells
+keep `.default`, and the default `.default` leaves the terminal's own colours
+(a transparent ground). Present writes cell links as OSC 8. The caller owns
+raw mode, alternate screen, capability negotiation, input buffering, resize
+events, and transport lifecycle.
 
 ## Input: normalized events
 
@@ -359,18 +415,51 @@ paste is ignored; callers own bracketed-paste text assembly.
 
 Call `beginProbe()` before sending startup probes; the DA1 reply ends probing,
 or call `endProbe()` explicitly on timeout. During this interval unmodified
-F3 presses are discarded to filter the CPR ambiguity found in the [libvaxis spike](spikes/libvaxis.md). Real
-F3 presses in the probe window can also be discarded. Afterwards F3 works.
+F3 presses are discarded to filter the CPR ambiguity found in the
+[libvaxis spike](spikes/libvaxis.md). Real F3 presses in the probe window can
+also be discarded. Afterwards F3 works.
+
+## Host: a small full-screen program's terminal
+
+`Host.init(gpa, io, env, options)` takes over the terminal on stdin and
+stdout (or `options.input` and `options.output`): raw mode, the alternate
+screen, Kitty keyboard flags (`kitty_flags`, default 1, disambiguate), and
+optionally SGR mouse reports, bracketed paste and focus events. Draw into
+`host.surface` and call `present()`. `next(timeout_ms)` waits for an event:
+`key`, `mouse`, `mouse_leave`, `focus`, paste markers, `resize` (the surface
+is already resized) or `quit` (with its cause: `terminate`, `hangup`,
+`interrupt` or `closed`), and returns null on timeout.
+`nextWith(timeout_ms, fds)` also wakes for input on up to `max_wake` (6) other
+descriptors, such as a server connection, and returns `ready` with the
+descriptor after the terminal's own events; one at end of file stays ready, so
+stop passing it. Key text is borrowed until
+the next call. SIGTERM, SIGHUP and SIGINT, and end of input, arrive as
+`quit`; return and let `deinit()` put back the modes and termios. Ctrl+Z
+(unless `suspend_key = false`) and SIGTSTP put the terminal back and stop the
+job; once continued, `next` takes the terminal again and returns `continued`
+(or `resize`), and the next `present` repaints everything. Without Kitty
+flags a lone Esc waits `escape_ms` (default 50) for the rest of a sequence
+split across reads before it counts as the Escape key. A panic restores the
+terminal when the program's root file has `pub const panic = term.Host.panic;`
+(a custom handler can call `Host.restoreTerminal()`). One Host may be active
+per process: it owns the handlers for those signals, SIGCONT and SIGWINCH
+while it lives. It connects to nothing. `Host.rawMode(termios)` returns the
+raw-mode settings it uses (as `cfmakeraw` makes them), for a program that
+drives its terminal without a Host.
+`zig build example-host` runs the smallest program on it
+([examples/host.zig](../examples/host.zig)); `zig build test-host` drives
+that program on a pty.
 
 ## VtView: per-client viewport
 
 A `VtView = .{}` follows the active area's top row. `scrollTo(vt,absolute_row)`
 sets a fixed top row in that terminal's current epoch; `follow()` resumes
-following. `draw(vt,surface,region)` copies visible cells and styles into the
-region, clearing uncovered cells and clipping incomplete wide glyphs.
+following. `draw(vt,surface,region)` copies visible cells, styles and OSC 8
+links into the region, clearing uncovered cells and clipping incomplete wide
+glyphs.
 `drawChanged(vt,surface,region)` is the incremental form: when the
-view's previous draw followed the active area of the same Vt, epoch, size
-and region, it rewrites only the rows `Vt.changes()` reports changed since;
+view's previous draw followed the active area of the same Vt, epoch, size,
+region and palette, it rewrites only the rows `Vt.changes()` reports changed since;
 otherwise it draws in full. The caller guarantees the region on the surface
 still holds that previous draw (nothing was drawn over it since).
 Both `draw` and `drawChanged` call `Vt.changes()`, so nothing else may
@@ -384,10 +473,14 @@ scroll gestures, pane geometry, cursor mapping, and resize authority.
 
 ### Host color query defaults
 
-`Vt.setQueryColors(.{ .fg = ?[3]u8, .bg = ?[3]u8, .cursor = ?[3]u8 })`
-sets local host RGB defaults for OSC 10/11/12 query replies. Null components
-use the terminal's own defaults. Program-set OSC colors take precedence;
-OSC 110/111/112 resets return queries to the host defaults. The values are
+`Vt.setQueryColors(.{ .fg = ?[3]u8, .bg = ?[3]u8, .cursor = ?[3]u8, .palette = ?[16][3]u8 })`
+sets local host RGB defaults for OSC 10/11/12 and OSC 4 query replies. Null
+components use the terminal's own defaults, except `palette`: without it,
+OSC 4 and OSC 21 queries for ANSI 0 to 15 go unanswered unless the program set that
+entry itself, and 16 to 255 answer the xterm defaults. Program-set OSC
+colors take precedence; OSC 110/111/112 and 104 resets return queries to the
+host defaults. `VtView.palette` paints cells in ANSI 0 to 15 from the same
+16 colours instead of passing the index to the host. The values are
 copied, so the caller retains no storage or callback lifetime obligation.
 Serialize this call with other Vt access. It emits nothing.
 
@@ -449,6 +542,13 @@ was negotiated and picks the odd stream IDs.
   `writer` is true and the stream is past `ATTACHED`.
 - `viewport(size)`: queues `RESIZE` for a writer whose viewport changed. A
   viewport that changes during the handshake is reported after `ATTACHED`.
+- `setColors(colors)`: the colours this client paints the pane in (`fg`, `bg`,
+  `cursor`, an optional 16-entry `palette`; null members are unknown). `ATTACH`
+  carries them as `colors`, each colour `#rrggbb`. A writer sends a change in
+  `RESIZE` (with its current size, and `colors: {}` once none are known); it
+  needs no resync.
+- `setCell(size)`: the host's cell size in pixels, sent as `ATTACH.cell`; null
+  or a zero dimension is unknown. A writer sends a change with a `RESYNC`.
 - `requestResync(cause)`: asks for a fresh snapshot. The screen stays until the
   next `READY`, and a second request while one is out does nothing.
 - `recoverBackfill(now_ms)`: call it once per transport turn. After history was
@@ -480,26 +580,25 @@ without one fails with `error.NoPassthrough`.
 venom-desk), so products never draw with libvaxis themselves. Every widget
 draws into a `Surface` region and takes `Input.Key`s (and, where it makes
 sense, `Input.Mouse` events); none touches a TTY, so
-tests render into a Surface and read cells back (`widgets.text.rowText`).
+tests render into a Surface and read cells back (`widgets.testing.rowText`).
 Widgets keep only view state (cursor, scroll); the caller owns the data.
 
 | Piece | What it does |
 |---|---|
-| `Theme`, `Role` | Styles by role (`normal`, `secondary`, `muted`, `faint`, `accent`, `ok`, `warn`, `err`, `info`, `border`, `border_focus`, `title`, `title_focus`, `selection`). Build one with `theme.Chrome.widgets()` (see [Theme](#theme)); `Theme.default` is `trve`, venom edition, ANSI 16, so the terminal or venomx theme picks the colours. Products may replace any field. |
+| `Theme`, `Role` | Styles by role (`normal`, `secondary`, `muted`, `faint`, `accent`, `ok`, `warn`, `err`, `info`, `border`, `border_focus`, `title`, `title_focus`, `selection`). Build one with `theme.Chrome.widgets()` (see [Theme](#theme)); `Theme.default` is `trve` with its `accent` as the signal, ANSI 16, so the terminal or venomx theme picks the colours. Products may replace any field. |
 | `layout` | `split(region, .horizontal \| .vertical, constraints, out)` with `fixed`, `percent` and weighted `fill` parts; `splitN`, `sideBySide`, `stacked`, `inset`; `hit(region, x, y)` maps a screen cell, such as a mouse position, into a region. |
 | `box.draw` | `none`, `single`, `rounded`, `heavy` borders (the shared chrome border styles), a title, a right-aligned badge, focus and role override; returns the inner region. |
-| `text` | `Span` (text + role + optional style), grapheme widths, `wrap` (word wrap across spans; hard newlines; long words split by grapheme), `drawSpans`/`drawText` with ellipsis, overlay and fill. |
+| `text` | `Span` (text + role + optional style), grapheme widths, `fitPrefix` (the longest prefix that fits a number of columns, cut between graphemes), `wrap` (word wrap across spans; hard newlines; long words split by grapheme), `drawSpans`/`drawText` with ellipsis, overlay and fill. |
 | `GroupedList` | Groups with fold state and one- or two-line items (glyph + role, title, right meta, detail line; bold for unread), as the venom agent list shows them. Keys: ↑↓ j k, Home/End, PgUp/PgDn, Enter/Space, ← → h l. `handleKey` returns `moved`, `toggled` or `activated`. `handleMouse`: the wheel moves the cursor, a click selects a row, clicking the selected item again activates it, and clicking a header folds it. `entryAt(groups, row)` maps a row to an entry. |
-| `ScrollView` | Wrapped `Block`s with follow-the-tail (scrolling up stops it, reaching the bottom resumes it), collapsible blocks with `▸`/`▾` and a preview, `n`/`p` select, Enter toggles, `E`/`C` all (the venom transcript view). `handleKey` returns `scrolled`, `selected`, `toggled` or `toggled_all` as the product's hook; `blockAt(row)` maps a row back to its block. `handleMouse`: the wheel scrolls `wheel_step` lines, a click on a collapsible block's first line toggles it, and a click on its other lines selects it. |
+| `list.scrollTop` | For a product's own scrolling list: `scrollTop(Scroll{top, selected, first, count, room}, context, lines)` returns the first row to draw, moved from `top` as little as it takes so the selected row shows whole (`first` scrolls up to a header above it). Row `i` takes `lines(context, i)` lines; `oneLine` for one-line rows. |
 | `TextInput` | Single- or multi-line, grapheme-aware editing, readline keys, history with draft restore, prompt and placeholder, horizontal or vertical scroll, terminal cursor placement. `handleKey` returns `edited`, `moved` or `submit`; `submit()` returns the text and records history. |
-| `leader_popup` | The leader popup: `place` and `draw`. See [Leader popup](#leader-popup). |
-| `FocusRing`, `keys` | Tab/Shift-Tab focus between widgets, `handleMouse(mouse, regions)` for click-to-focus (it returns the index hit), and key matchers (`named`, `char`, `ctrl`, `alt`). Widgets return null for keys they don't use, so a product routes: focused widget first, then its own bindings, then the ring. |
+| `FocusRing`, `keys` | Tab/Shift-Tab focus between widgets, `handleMouse(mouse, regions)` for click-to-focus (it returns the index hit), and key matchers (`pressed`, `named`, `namedAny`, `char`, `ctrl`, `alt`; releases never match). Widgets return null for keys they don't use, so a product routes: focused widget first, then its own bindings, then the ring. |
 
-Mouse handlers hit-test against the region of the widget's last draw (`area`), so draw before routing events, and they ignore events outside it. A product can offer every event to each widget, or route by `layout.hit(region, x, y)`.
+Mouse handlers hit-test against the region of the widget's last draw (`area`),
+so draw before routing events, and they ignore events outside it. A product can
+offer every event to each widget, or route by `layout.hit(region, x, y)`.
 
-`ScrollView` caches wrapped lines per block ([design](scroll-cache.md)) and re-wraps a block only when its width, its spans slice, a span's text slice or `Block.revision` changes. Bump `revision` after rewriting span bytes in place. `wraps` counts block wraps and `scans` block key compares. Each frame compares every block's key, which is O(blocks). A product that knows only the tail changed can call `assumeUnchanged(prefix)` before the draw, promising that blocks `0..prefix` are unchanged since the last layout, and the frame then costs O(new blocks). The promise is optional and lasts for one layout, so leaving it out is always correct. A width change, `toggle` and `handleKey` override it; `setAll` can't, so don't promise past a block it changed. A broken promise panics in Debug and ReleaseSafe, and in ReleaseFast can draw stale lines or read out of bounds. See `docs/scroll-cache.md` for the design and the 10k-block benchmark (`zig build bench-scroll`). The view owns the cache: call `deinit(gpa)`. `TextInput.init(gpa, opts)` pairs with `deinit()`.
-`zig build example-widgets` runs the demo in `examples/widgets.zig`; its
-`App` is also driven headlessly by raw key and SGR mouse bytes in `zig build test`.
+`TextInput.init(gpa, opts)` pairs with `deinit()`.
 
 ## Chrome: shared presentation-client logic
 
@@ -512,212 +611,156 @@ that also builds with `-Dheadless=true`, and `venom-term` re-exports it as
 `term.chrome`:
 
 ```zig
-const term = b.dependency("venom_term", .{ .target = target, .optimize = optimize, .headless = true });
+const term = b.dependency("venom_term", .{
+    .target = target, .optimize = optimize, .headless = true,
+});
 client.addImport("term_chrome", term.module("chrome"));
 ```
 
 | Piece | What it does |
 |---|---|
 | `tags` | `Tag`, the owned sorted `Tags` map (`put`, `get`, `remove`, `clone`, `same`, `matches(when)`, `fromValue` for both wire shapes), `validKey`, `validValue`, `validText`, `max_tags`. |
-| `keys` chords | `Chord`, `parseChord` (Kitty names: `ctrl+space`, `alt+shift+left`, `%`, `ctrl++`), `fromKey` (an `Input.Key` with legacy and Kitty input compared equal; `Input.parse` has already made ESC ^A Ctrl+Alt+`a`), `formatChord`/`chordText`, `Sequence`/`parseSequence` (1–4 keys), `legacyDeliverable` (true for a Ctrl chord exactly when `fromKey` gets it back from its bytes, so not `ctrl+h`, `ctrl+i`, `ctrl+m`, `ctrl+[`, `ctrl+?`), `legacyByte`. Named keys use `Input.NamedKey` values. |
-| `keys` placeholders | `placeholders`, `placeholder`, `spliced`/`splicedValue` (a placeholder inside a longer string is refused), and `Placeholders` (whole-element substitution in argv and verb args). |
-| `keys` config | `BindingConfig`, `GroupConfig`, `TableConfig`, `PrefixConfig` (the ZON and JSON records), `Settings` (the parsed scalars `leader`, `unlock`, `popup_delay_ms`, `timeout_ms`; a client sets them from its config, because the first, second and last still default to `ctrl+space`, `ctrl+alt+space` and 2000), `LayerConfig` and `parseLayerConfig` (the `keys` member of one config file, for each of the defaults and user layers; a field name unknown anywhere under `keys` fails with `reason` `unknown_field` and its path as `param`, such as `keys.tables.0.lable`, and other top-level sections are ignored), `validLabel` (1–40 bytes, no control characters), `Group`, `group` (a compile-time built-in group). |
-| `keys.prefixes` | `parsePrefixes` (one layer's entries; a repeated name fails), `mergePrefixes(defaults, user)` (the user's entry wins per name), `effectivePrefix(moves, name, registered)`. A table with no sub-prefix never moves. |
-| `keys.Tables(Local, hooks)` | A product's tables over its own local commands: `Target` (`local`, `verb` + JSON args, `exec` argv; `eql`, `name`), `Binding` (`label`, `text()`), `Table` (`label`, `groups`), `binding` and `labeled` (compile-time built-ins), `parseBinding`, `parseTable`, `applyPrefixes`, `resolve` (user > defaults > product > builtin by name, sub-prefix and overlapping sequence; same-layer `conflicts`, cross-layer `shadowed`; `when` through an `Active`), `Resolved.lookup`/`next`/`group`/`path`/`prefixTable`, `tableJson`/`tableFromJson` (the `keys.list` form, with labels and groups), `groupConfigsFromJson`. `hooks` names locals and checks verbs. |
-| `keys.Tables(…).Router` | Per-client leader, lock and timeout: `feed(settings, tables, active, chord, now)` returns `pass`, `leader`, `partial`, `send_leader`, `run`, `unlocked`, `unbound` or `overflow`; `chordOf(settings, cp, mods, shifted, text, base_layout)` is the chord to feed for a host key: `fromKey`, falling back to an ASCII Kitty base-layout key for a non-ASCII character unless that character is the leader, the unlock key or a binding at this level; `lock`, `tick`, `nextDeadline`, `end`, `modeText` (`LEADER`, `LEADER <table>`, `LEADER <group>` in a sticky group, `LOCK`), `next` and `path` for the popup, `stickyGroup`, `popupHidden`. |
-| `leader_popup` | What the popup shows and when: `Row`, `Model`, `rows`, `keyText`, `title`, `model`, `Leader`, `Timer`. See [Leader popup](#leader-popup). |
-| `status` | `Side` (`left`, `center`, `right`), `Style`, `Level`, `NotifyLevel`, `glyph`, `levelStyle`, `notifyStyle`, `AttentionConfig`. Status-bar config: `Config` (`position`, `left`/`center`/`right` lists defaulting to `default_left`/`default_right`, `unlisted`, `segments`; `segment(id)`, `format(id)`, `listed(id)`, and `check`, which reports `status_layout`, `segment` or `template` with the template's offset), `Segment` (slot fields, plus one source: `text`, `format` (with `panes`), `rule`, `exec`, `group_of`), `Click`, `Rule`, `Exec`, `validGroup`, `validIcon`. `Builder` (`config`, client `toggled` ids; `add`/`addSegment` take product segments with optional `group`, `icon`, `group_of`; `addConfigured(lookup)` adds the config's `user.*` static, template and group sources; `items()` applies slot overrides, `.show`, the lists, `.unlisted`, glyphs, and fills groups, dropping empty ones). `layout` (drops by priority across all three sides together, groups drop their lowest-priority members first, only the first item that doesn't fit is truncated with `…`; sides draw in list order, the centre at the middle and pushed sideways to keep one blank column from either side), `hit(placed, col)` (segment or group member under a click), and `render` (plain text). |
+| `keys` chords | `Chord`, `parseChord` (Kitty names: `ctrl+space`, `alt+shift+left`, `%`, `ctrl++`), `fromKey(cp, mods, shifted, text)` (a host key's chord, legacy and Kitty input compared equal; `Input.parse` has already made ESC ^A Ctrl+Alt+`a`), `formatChord`/`chordText`, `Sequence`/`parseSequence` (1–4 keys), `legacyDeliverable` (true for a Ctrl chord exactly when `fromKey` gets it back from its bytes, so not `ctrl+h`, `ctrl+i`, `ctrl+m`, `ctrl+[`, `ctrl+?`), `legacyByte`. Named keys use `Input.NamedKey` values. |
+| `keys` variables | `Vars` (`mod`, a modifier set; `leader`, a whole key), `parseMods`, `parseChordIn` and `parseSequenceIn` (`mod+h`, `leader w`; text that uses an unset variable is not a key). `Settings` (`mod`, default `alt`; `leader`, default none; `menu_delay_ms`; `timeout_ms`, 0 waits forever) and `Settings.vars()`. |
+| `keys` placeholders | `placeholders` (`{pane}`, `{workspace}`, `{session}`, `{ticket}`), `placeholder`, `isTicket`, `optional_placeholders` (`{pane?}`, `{workspace?}`, `{session?}`: with no value, an argv element that is one, or `--flag={x?}`, is dropped, as is a verb args member whose value is one) and `optional`, `spliced`/`splicedValue` (a placeholder inside a longer string is refused; `--flag={x?}` is not a splice), and `Placeholders` (whole-element substitution in argv and in a copy of verb args). |
+| `keys` binds | `Bind` (`map`, `keys`, `seq`, `target`, `label`, `short`, `section`, `source`, `owner`, `when`; `text()`), `Target` (`do` with an action name, a verb when it has a dot, and JSON object `args`; `exec` argv; `map` with `How` `stay`, `once` or `pass`; `send`; `unbind`), `BindSpec` and `parseBind(a, spec, ParseOptions)` (failures name the field: `keys`, `do`, `args`, `exec.N`, `label`, `when`), `parseAction` (`send`, `map <name> [once\|pass]`, or an action name), `actionText`, `Source` (`builtin` < `registered` < `config`), `leader_binds` (add when a leader is set), `Level`/`LevelSpec`/`parseLevel` (a label for a level of keys), `bindJson`/`bindFromJson` (the `keys.list` form), `tagsFromJson`, `validName`, `validAction`, `validLabel`. |
+| `keys.Keymap` | `resolve(a, binds, levels)`: per map, a higher source wins over any bind whose keys equal or begin its own (`override`), and in one source the first given wins (`overlap`); both land in `problems` with the bind dropped and the one kept. Binds whose `when` filters never match one pane together never clash. `lookup(map, keys, active)`, `next` (one `Next` per key that may follow), `levelLabel`, `path`. |
+| `keys.Router` | Per-screen state, no allocation: `feed(settings, keymap, active, chord, now)` returns `pass`, `partial`, `run`, `map` or `cancelled`; `enter(map, how)`, `reset`, `tick`, `refocus`, `chordOf(keymap, active, cp, mods, shifted, text, base_layout)` (a shifted key matches a bind spelled `shift+` and the key first, so `alt+shift+2` matches on any layout of a Kitty host, then the character it types; falls back to an ASCII Kitty base-layout key unless the character itself is bound here; a digit key that types a symbol without Shift is its digit first), `activeMap`, `activeHow`, `pending`, `nextDeadline`, and `next`/`path` for the popup. See [Maps and the router](#maps-and-the-router). |
+| `leader_popup` | What the popup's text says and when it is up: `keyText`, `title`, `Timer`. See [Leader popup](#leader-popup). |
+| `status` | `Side` (`left`, `center`, `right`), `Style` (a theme colour name: a role, a hue or `#rrggbb`; `""` or an unknown name is the bar's own text), `Level`, `NotifyLevel`, `glyph`, `levelStyle`, `notifyStyle`, `AttentionConfig`. Status-bar config: `Config` (`position`, `left`/`center`/`right` lists defaulting to `default_left` (`venomx.session`, `.nested`, `.mode`, `.workspaces`, `.pane`) and `default_right` (`venomx.message`, `.notify`, `.tray`, `.sessions`, `.clock`), a client's defaults that differ from the venomx daemon's own, `unlisted`, `segments`; `segment(id)`, `format(id)`, `listed(id)`, and `check`, which reports `status_layout`, `segment` or `template` with the template's offset), `Segment` (slot fields, plus one source: `text`, `format` (with `panes`), `rule`, `exec`, `group_of`), `Click` (a click target written as a key bind: an action name, `false`, or `do`/`exec` with `args` and `label`), `Rule`, `Exec`, `validGroup`, `validIcon`. `Builder` (`config`, client `toggled` ids; `add`/`addSegment` take product segments with optional `group`, `icon`, `group_of`; `addConfigured(lookup)` adds the config's `user.*` static, template and group sources; `items()` applies slot overrides, `.show`, the lists, `.unlisted`, glyphs, and fills groups, dropping empty ones). `layout` (drops by priority across all three sides together, groups drop their lowest-priority members first, only the first item that doesn't fit is truncated with `…`; sides draw in list order, the centre at the middle and pushed sideways to keep `side_gap` (two) blank columns from either side; left and right keep the same gap), `hit(placed, col)` (segment or group member under a click), and `render` (plain text). |
 | `status.template` | Status templates: `parse(a, source, kind)` → `ok: Template` or `failed: Failure{offset, reason}` (`invalid_params.template`), `check`, `isVariable(name, kind)` (the closed table; `event.*` only for `kind = .rule`), `render(a, template, lookup)` and `renderSource` (output cleaned of C0, DEL, C1 and bidi controls and capped at 256 bytes), `Lookup` (caller-supplied `get(name)` plus `clock_now`), `pairs`, `Clock` (`fromEpoch(seconds, utc_offset)`, `format` with `%H %M %S %d %m %Y %y %a %b %p %%`), `clean`. |
 | `exec_env` | The environment of a key binding's `exec` child: `withheld(entry)` (no `=`, `VENOMX_TOKEN`, `VENOMX_PRINCIPAL`, or a value `credential` flags) and `childEnviron` (a `NAME=value` slice minus withheld entries). Also the token-shaped pattern (`Token`, `findToken`, `containsToken`) and credential table (`credential(name, value)` → `"credential"`, `"owner_credential"` or null), which the venomx daemon re-exports for its spawn environment. |
 
-### Labels, groups and the next-keys lookup
+### Maps and the router
 
-Tables and bindings take `.label`, and a table takes `.groups` to name its
-inner prefixes. A group's `.key` is relative to the table's prefix, its `.label`
-is required, and it must have a binding under it. `parseTable` rejects a bad
-label, a group with nothing under it, a repeated group and a key leader mode
-would take first (`backspace` anywhere, `esc` before the last key).
+A bind is a key sequence in a map. `root` is always on; other maps are
+entered by a bind whose `do` is `map <name>`:
+
+| Way in | What it does |
+|---|---|
+| `stay` | Until `esc` (unless the map binds `escape`) or a bind to `map root`. An unbound key falls through to `root`, then to the pane |
+| `once` | For one bind, then back to the map it was entered from. An unbound key ends it and is swallowed. The leader's way: `leader_binds` open `main` once |
+| `pass` | Only the map's own binds are taken; every other key, `esc` too, goes to the pane (lock) |
 
 ```zig
-const t = try K.parseTable(a, .{
-    .name = "venom",
-    .prefix = "v",
-    .label = "venom",
-    .groups = &.{.{ .key = "a", .label = "agents" }},
-    .bind = &.{
-        .{ .key = "a s", .label = "stop", .exec = &.{ "venom", "agent", "stop", "--pane", "{pane}" } },
-        .{ .key = "s", .label = "settings", .verb = "pane.popup" },
-    },
-}, .product);
+const vars = settings.vars();
+const b = (try keys.parseBind(a, .{ .keys = "mod+r", .do = "map resize" }, .{
+    .vars = vars, .source = .config, .known = knownAction,
+})).ok;
+const km = try keys.Keymap.resolve(a, all_binds, levels); // km.problems: overlaps and overrides
+switch (router.feed(settings, &km, active, chord, now)) {
+    .pass => {}, // send the key to the pane
+    .run => |bind| {}, // run bind.target (`do` or `exec`)
+    .partial, .map, .cancelled => {}, // redraw the key line or popup
+}
 ```
 
-`Router.next` and `Resolved.next` return one `Next` per key, so a popup draws
-from it with no further lookup:
+In a pending sequence, `esc` cancels (a bind of `escape` at that point runs
+instead) and `backspace` takes back the last key. A pending sequence and a
+`once` map end after `timeout_ms` without a key (`tick`, `nextDeadline`).
 
-| `Next` field | Meaning |
-|---|---|
-| `key` | The chord (`chordText` prints it) |
-| `more` | More keys follow: draw `+` |
-| `label` | A binding's label, else its local action, verb or `argv[0]`. A `more` row has the group's label, the table's label or name, or `…` for an inner prefix no group names |
-| `sticky` | A `more` row that opens a sticky group |
-| `entry` | The first entry reached, with its table and binding |
-| `sameRow(other)` | Same target and label, so they share a row (`h ←  focus left`) |
-
-`Router.path` gives the header, one name per key typed, and the client puts its
-own name in front (`venomx › venom › agents`).
-
-### Leader mode
-
-In leader mode every key is swallowed, and `feed` never returns `pass`.
-
-| Key | What happens | `feed` returns |
-|---|---|---|
-| A bound key | Runs; leader mode ends, unless a sticky group holds it | `run` |
-| An inner prefix | Goes down a level | `partial` |
-| `esc` | Leader mode ends, from any level and from a sticky group. A binding for `escape` at this level runs as it ends, which is how a client clears its selection | `unbound`, or `run` if bound |
-| `backspace` | Up one level; out of leader mode from the root | `partial`, `leader` at the root, `unbound` from the root |
-| An unbound key | Leader mode ends, also in a sticky group | `unbound` |
-| The leader, at the root | Sends the leader to the pane | `send_leader` |
-| `?`, unbound, in a sticky group | Shows the popup again; the client stays there | `partial` |
-
-- **`unbound` means cancelled.** It holds what was typed, that key last, and
-  needs no message: the key only has to be swallowed.
-- **`timeout_ms = 0` means no timeout.** `tick` never ends leader mode and
-  `nextDeadline` is null, so an event loop need not wake for it. A non-zero value
-  restarts on every key, sticky bindings included.
-- **Sticky groups.** After `run`, `pending()` stays true, `stickyGroup()` names
-  the group, `modeText` is `LEADER <group>`, and `popupHidden()` is true until
-  `?` or a move to another level. A binding in a plain group nested inside a
-  sticky one returns to the sticky level. The binding pointer stays valid for as
-  long as the tables do; end the router before replacing them.
-
-`popup_delay_ms` is in `Settings` for the popup's `Timer`, and the router does
-not read it.
+`Keymap.next` and `Router.next` return one `Next` per key, so a popup draws from
+it with no further lookup: `key`, `bind` (the first reached), `more` (more keys
+follow: draw `+`), `label` (the bind's label, else its action name, map name or
+`argv[0]`; a `more` row has the level's label or `…`), and `sameRow(other)`
+(same target and label, so they share a row). `Router.path` gives the header:
+the map unless `root`, then one name per key typed.
 
 ### Leader popup
 
-`venomx attach`, venom and venom-desk draw the same popup. It has two halves:
-`chrome.leader_popup` is headless and says what it shows and when, and
-`widgets.leader_popup` draws that on a `Surface`.
+`chrome.leader_popup` is the headless part of a leader popup: its key text,
+its header and when it is up. The client draws the popup itself, from
+`Router.next` and `Router.path`.
 
 ```zig
 const popup = term.chrome.leader_popup;
 var timer: popup.Timer = .{};
 
-// After anything that can change the router (`feed`, `tick`, `end`, `lock`,
-// `begin`), and when `timer.nextWake()` passes. Once per loop turn before drawing
-// is simplest:
+// After anything that can change the router (`feed`, `tick`, `enter`, `reset`,
+// `refocus`), and when `timer.nextWake()` passes. Once per loop turn before
+// drawing is simplest:
 _ = router.tick(now);
-const out_of_date = timer.sync(.of(&router), settings.popup_delay_ms, now);
+const out_of_date = timer.sync(.of(&router), settings.menu_delay_ms, now);
 
 // In the event loop, wake for the earliest of these. Both are null when nothing
 // is waiting, so an open popup costs no wakeups.
 const wake = [_]?i64{ timer.nextWake(), router.nextDeadline() };
 
-// In the frame, after the panes and from a per-frame arena:
-if (timer.visible()) {
-    const model = try popup.model(arena, "venomx", &router, .{ .key = settings.leader, .label = "send-leader" });
-    const covered = try term.widgets.leader_popup.draw(&surface, pane_area, &theme, model, .{});
-}
+// In the frame, after the panes: draw the popup if `timer.visible()`.
 ```
 
 **When it is up (`Timer`).** Times are the router's clock, in milliseconds.
 
 | What happens | Popup |
 |---|---|
-| The leader or a prefix key, popup down | Up `popup_delay_ms` later; at once for 0. Another key first restarts the wait or ends it, so it is never drawn |
-| A prefix key or `backspace`, popup up | Stays up, showing the new level at once, so reading down a tree does not flicker |
-| A sticky group's binding runs | Down, and it stays down for later bindings |
-| `?` in a sticky group, popup hidden | Up at once, with no delay. During the first wait, `?` changes nothing and the wait finishes |
-| `backspace` out of a hidden sticky group | Up after the delay |
-| Leader mode ends, by a key, `tick`, `end` or `lock` | Down, at the next `sync` |
+| The first key of a sequence, or a `once` map entered, popup down | Up `menu_delay_ms` later; at once for 0. Another key first restarts the wait or ends it, so it is never drawn |
+| Another key of the sequence or `backspace`, popup up | Stays up, showing the new level at once, so reading down a tree does not flicker |
+| Nothing pending any more, by a key, `tick`, `reset` or `enter` | Down, at the next `sync` |
 
 A `Timer` holds no router, so it learns of a change only through `sync`. Leader
-mode can end with no key (`tick` on `keys.timeout_ms`, `end` on a keymap reload);
+state can end with no key (`tick` on `keys.timeout_ms`, `reset` on a keymap reload);
 without a `sync` the frame would still draw the popup while keys go to the pane.
-Extra calls change nothing, and it reads only the router's state. It returns true when the frame is out of date: draw again what the popup covered
+Extra calls change nothing, and it reads only the router's state. It returns
+true when the frame is out of date: draw again what the popup covered
 (a smaller or absent popup uncovers cells), then the popup if `visible()`.
 
-**What it says (`model`).** `Model` has `title` and `rows`, built from
-`Router.next` and `Router.path`, so `rows` keeps their order: key-table precedence,
-and table order within a table.
+**What it says.** `title(a, client, path)` gives the header,
+`client › map › level`. `client` is who draws it, so a product's popup names
+the product and can't pass for the client's. `keyText` shows arrows as glyphs
+and `escape` as `esc`, and keeps modifiers (`ctrl+←`).
 
-- **Header.** `client › table › group`. `client` is who draws it, so a product's
-  popup names the product and can't pass for the client's.
-- **Rows.** `Row` has `keys`, `more` (draw `+`) and `label`. Bindings with the
-  same target and label share the first one's row (`h ←  focus left`). `keyText`
-  shows arrows as glyphs and `escape` as `esc`, and keeps modifiers (`ctrl+←`).
-- **A bound `escape` is a row like any other** (`esc  clear-selection`), because
-  it does run. To leave one out, filter the `Next` slice and call `rows`.
-- **The leader's own row.** `Router.feed` handles the leader at the root without
-  a binding, so a binding on the leader's key can't run there and `model` gives it
-  no row. What the key does belongs to the client: `Leader.label` adds a row after
-  the tables' rows at the root (`send-leader` in venomx, the switcher in venom),
-  and null adds none.
-
-Headless cores can test `Model` and `Timer` through the `chrome` module.
-
-**How it draws (`widgets.leader_popup`).** `draw(surface, area, theme, model,
-opts)` draws at the bottom-left of `area` and returns the region it covered.
-Pass the terminal less any status line. `place(area, model, opts)` returns the
-same layout with no drawing, for a client that must know what is covered before
-it patches panes row by row.
-
-- **Size.** The box fits its content and header, up to `area`. It uses the fewest
-  columns of at most `opts.max_rows` rows (default 6). If the width doesn't allow
-  that many, it uses as many as fit and goes taller.
-- **Too small.** The rows that fit, in order, then `…` in the last slot. One
-  column always fits: its labels are cut with `…`. Under 3 rows or 6 columns there
-  is no border or header. A label takes at most 40 columns, which matters for an
-  unlabelled `exec` showing a long `argv[0]`.
-- **Overlay.** It takes no focus and changes no pane. It hides the terminal cursor
-  if that is under the popup, and blanks a wide glyph its edge cuts. `VtView`'s
-  `drawChanged` needs an untouched region, so draw covered panes in full.
-- **Cost.** Drawing happens only in a client's frame, and redrawing an unchanged
-  popup adds no damage, so `present` writes nothing. `zig build bench-popup
-  -Doptimize=ReleaseFast` measures it.
-
-### Moving a prefix
-
-`keys.prefixes` is config, not table state, so apply it to the current tables
-whenever they change, and a move survives a registrar replacing the table:
-
-```zig
-const defaults = (try keys.parseLayerConfig(arena, defaults_bytes)).ok; // `config check` reports `.failed`
-const user = (try keys.parseLayerConfig(arena, user_bytes)).ok;
-const moves = try keys.mergePrefixes(arena, (try keys.parsePrefixes(arena, defaults.prefixes)).ok, (try keys.parsePrefixes(arena, user.prefixes)).ok);
-const tables = try K.applyPrefixes(arena, registered_and_config_tables, moves);
-const resolved = try K.resolve(arena, tables, active); // table precedence on the moved prefix
-const reported = try K.tableJson(arena, &tables[i]); // `keys.list` reports the effective prefix
-```
-
-Tests cover the key-table conformance cases at the module level, including the
-exec environment (`exec_env`): no venomx token or principal, and no
-credential-looking value. They also cover each behaviour above, including a
-prefix moved by `keys.prefixes` surviving a replaced table.
+Tests cover the exec environment (`exec_env`: no venomx token or principal,
+and no credential-looking value) and each behaviour above.
 
 ## Theme
 
-`term.theme` holds the brand colour tokens (`src/brand/tokens.json`) as typed data, so products draw chrome by role and never hard-code a colour.
+`term.theme` holds the colour themes as typed data: the brand colour tokens
+(`src/brand/tokens.json`) and palettes ported from other projects. Products
+draw chrome by role and never hard-code a colour.
 
 ```zig
 const theme = term.theme;
-const chrome: theme.Chrome = .{ .theme = &theme.trve, .edition = .venomx, .mode = theme.Mode.detect(env) };
+const signal = theme.trve.lookup("orange"); // a role, a hue or "#rrggbb"
+const mode = theme.Mode.detect(null, env); // null: nothing learnt from the terminal
+const chrome: theme.Chrome = .{ .theme = &theme.trve, .signal_swatch = signal, .mode = mode };
 try surface.text(bar, " main ", chrome.sessionBlock());
-const mark = chrome.statusMark(.warn); // "▲" in gold
+const mark = chrome.statusMark(.warn); // "▲" in the warn colour
 const roles = chrome.widgets(); // widgets.Theme for box, list, scroll, input
 ```
 
+A theme's public names are the stable contract:
+
+- `kind`: `dark` or `light`;
+- roles: `bg`, `bg_raised`, `bg_bar`, `selection`, `border`, `border_strong`,
+  `fg`, `fg_dim`, `muted`, `faint`, `accent`, `on_accent`, `ok`, `warn`,
+  `danger`, `info`, `cursor`;
+- hues: `red`, `orange`, `yellow`, `green`, `cyan`, `blue`, `purple`;
+- `ansi`: 16 colours.
+
 | Name | Meaning |
 |---|---|
-| `Theme` | One brand theme: `void`, `crypt`, `grave`, `ash`, `rule`, `rule_strong`, `bone`, `bone_dim`, `muted`, `faint`, the signals and their `on_` colours (`blood`, `ember`, `lichen`), `verdigris`, `gold`, `frost`, the status roles `ok`, `warn`, `danger`, `info`, `focus`, and `ansi: [16]Rgb`. Each role is a `Swatch`: its exact RGB and its ANSI fallback. |
-| `trve`, `bone`, `byName` | The built-ins: `trve` (dark, default) and `bone` (light). A test compares them with `src/brand/tokens.json`. The logo-only tokens (`logo-ink`, `logo-venom`, `logo-venomx`, `logo-venom-os`) have no role, on purpose: they are for the logo files only. |
-| `Edition` | `venom` (blood), `venomx` (ember), `venom_os` (lichen): `signal(theme)` and `onSignal(theme)`. |
-| `Mode` | `ansi16` or `truecolor`; `Mode.detect(env)` reads `COLORTERM` (`truecolor` or `24bit`). RGB is used only in `truecolor`. |
+| `Theme` | One theme: `name`, `kind`, `roles` (`Roles`), `hues` (`Hues`) and `ansi: [16]Rgb`. Each colour is a `Swatch`: its exact RGB and its ANSI fallback. |
+| `theme.named(name)` | The role or hue called `name`, or null. Brand names are not public names. |
+| `theme.lookup(text)` | A colour as a tag writes it: a role, a hue or `#rrggbb`. |
+| `parseColor(text)` | `#rrggbb` (either case) as a `Swatch`; its ANSI fallback is the nearest of the 16 colours in the conventional xterm palette. Null for any other text. |
+| `Theme.fromJson(gpa, text, name)` | Reads a theme from JSON: `{"inherits": "trve", "kind": "dark", "roles": {...}, "hues": {...}, "ansi": [16 × "#rrggbb"]}`, every key optional. It starts from the built-in it inherits (else the one of its kind: `trve` dark, `bone` light); the colours given replace the RGB and keep the built-in's ANSI fallback. Unknown keys and names are errors (`UnknownName`, `UnknownTheme`, `BadColour`, `BadTheme`). |
+| `jsonStringify`, `writeJsonFields` | `std.json.Stringify` writes a theme as `{"kind", "roles", "hues", "ansi"}`, all `#rrggbb`; `fromJson` reads it back. `writeJsonFields(jw)` writes the same fields into an object the caller opened. |
+| `trve`, `bone` | The brand built-ins: `trve` (dark, default) and `bone` (light). Tests compare their roles and hues with `src/brand/tokens.json` (`accent` and `red` are blood, `orange` ember, `green` lichen, `cyan` verdigris, `blue` frost, `yellow` gold, `purple` is `ansi-5`). The `logo-*` tokens have no role, on purpose: they are brand guidance for the logo files. |
+| `builtins`, `byName(name)` | Every built-in, the brand's first, then palettes ported from other projects: `catppuccin-mocha`, `catppuccin-macchiato`, `catppuccin-frappe`, `catppuccin-latte`, `tokyonight-night`, `tokyonight-storm`, `tokyonight-moon`, `tokyonight-day`, `gruvbox-dark`, `gruvbox-light`, `rose-pine`, `rose-pine-moon`, `rose-pine-dawn`. Each maps its project's palette to the roles and hues once, takes the project's own terminal palette as `ansi` and its signature colour as `accent`, and falls back to the same ANSI colours as `trve` (dark) or `bone` (light). `byName` finds any of them; `fromJson` can inherit any of them. |
+| `ported`, `Hue` | `ported(name, kind, roles, hues, accent, palette)` builds such a theme at compile time from `#rrggbb` text: every role but `accent`, `ok`, `warn`, `danger` and `info`, which are the hue `accent` names, `green`, `yellow`, `red` and `blue`. |
+| `Mode` | `none`, `ansi16`, `ansi256` or `truecolor`. `Mode.detect(backend, env)`: a non-empty `NO_COLOR` gives `none`; otherwise the first that knows wins: `backend` (what the caller learnt from the terminal, or null), `COLORTERM` (`truecolor` or `24bit`), `TERM` (`dumb` is `none`, a `-direct`, `truecolor` or `24bit` name is truecolor, a `256color` name is `ansi256`); anything else is `ansi16`. `mode.downsample(color)` turns a colour into one the mode can show: RGB to the nearest 256-palette cube or grey entry, or to the nearest of the 16 conventional ANSI colours; indices above 15 to the nearest of the 16; everything to `.default` in `none`. |
 | `Status`, `Mark` | `ok` ●, `warn` ▲, `danger` ✕, `info` ◆, `idle` ○ (muted). `chrome.statusMark(status)` returns the glyph and its style. |
-| `Chrome` | A theme resolved for an edition and a mode: `color(swatch)`, `ansi(i)`, `signal()`, `text(swatch)`, `fill(ground, on)`, `focusedBorder()`, `inactiveBorder()`, `statusBar()`, `sessionBlock()`, `mutedText()`, `faintText()`, `statusMark(status)`, `widgets()`. |
+| `Chrome` | A theme resolved for a signal and a mode. The signal is `signal_swatch` when set, else the theme's `accent`; text on a fill of it is the theme's `on_accent`. `color(swatch)`, `ansi(i)`, `signal()`, `signalSwatch()`, `onSignalSwatch()`, `background()` and `foreground()` (`bg` and `fg`: the terminal's own without truecolor), `text(swatch)`, `fill(ground, on)`, `focusedBorder()`, `inactiveBorder()`, `statusBar()`, `statusSegment(name)` (a status `Style` name on the bar, `danger` bold), `sessionBlock()`, `mutedText()`, `faintText()`, `statusMark(status)`, `widgets()`. |
 
-Without truecolor, a role falls back to the ANSI colour with the same meaning in the brand palette (red is blood, bright black is dim output), not the RGB-nearest entry, which would put `muted` on cyan. The ground and the primary text keep the terminal's default colours, and a coloured fill such as the session block is drawn as reverse video, so its text takes the terminal's background, as the `on-` tokens intend. `bone`'s fallbacks assume a light terminal with a conventional palette.
+With 256 colours a role takes the nearest palette entry, except the ground and
+the primary text, which keep the terminal's defaults as with 16. In `none` every
+colour is the terminal's own and a fill is plain reverse video. With 16 colours,
+a role falls back to the ANSI colour with the same meaning in the brand palette
+(red is blood, bright black is dim output), not the RGB-nearest entry, which
+would put `muted` on cyan. The ground and the primary text keep the terminal's
+default colours, and a coloured fill such as the session block is drawn as
+reverse video, so its text takes the terminal's background, as the `on-` tokens
+intend. `bone`'s fallbacks assume a light terminal with a conventional palette.
 
 ## Pane input encoding
 

@@ -1,6 +1,8 @@
 pub const Vt = @import("vt").Vt;
 pub const Surface = @import("surface.zig").Surface;
 pub const Input = @import("input.zig").Input;
+/// The terminal of a small full-screen program: raw mode, modes, events, restore.
+pub const Host = @import("host.zig").Host;
 pub const VtView = @import("view.zig").VtView;
 pub const widgets = @import("widgets.zig");
 pub const theme = @import("theme.zig");
@@ -15,6 +17,7 @@ pub const Cell = @import("types").Cell;
 pub const Region = @import("types").Region;
 test {
     @import("std").testing.refAllDecls(@This());
+    _ = @import("host.zig");
 }
 
 test "headless status widths agree with widget terminal widths" {
@@ -32,7 +35,10 @@ test "headless status widths agree with widget terminal widths" {
         "a界😀é",
     };
     for (samples) |sample| {
-        try @import("std").testing.expectEqual(widgets.text.width(sample), chrome.status.width(sample));
+        try @import("std").testing.expectEqual(
+            widgets.text.width(sample),
+            chrome.status.width(sample),
+        );
     }
 }
 
@@ -58,14 +64,18 @@ test "chrome.status.width never undercounts emoji sequences against widgets.text
         var cp: u21 = r[0];
         while (cp <= r[1]) : (cp += 1) {
             if (cp >= 0xd800 and cp <= 0xdfff) continue;
-            if (!chrome.status.cell_width.isEmoji(cp) and !(cp >= 0x2600 and cp <= 0x27bf) and !(cp >= 0x1f000 and cp <= 0x1faff)) continue;
+            if (!chrome.status.cell_width.isEmoji(cp) and !(cp >= 0x2600 and cp <= 0x27bf) and
+                !(cp >= 0x1f000 and cp <= 0x1faff)) continue;
             var buf: [16]u8 = undefined;
             const n = std.unicode.utf8Encode(cp, &buf) catch continue;
             for (suffixes) |suf| {
                 @memcpy(buf[n..][0..suf.len], suf);
                 const sq = buf[0 .. n + suf.len];
                 if (chrome.status.width(sq) < widgets.text.width(sq)) {
-                    std.debug.print("undercount U+{X} + suffix len {d}: {d} < {d}\n", .{ cp, suf.len, chrome.status.width(sq), widgets.text.width(sq) });
+                    std.debug.print(
+                        "undercount U+{X} + suffix len {d}: {d} < {d}\n",
+                        .{ cp, suf.len, chrome.status.width(sq), widgets.text.width(sq) },
+                    );
                     return error.TestUnexpectedResult;
                 }
             }

@@ -49,12 +49,21 @@ pub fn main(init: std.process.Init) !void {
         try line.append(gpa, 0x7f);
         try line.appendNTimes(gpa, 'x', 166);
     } else return error.InvalidLoad;
-    const unit: usize = if (std.mem.eql(u8, load, "zwjvar")) "👩\u{200d}💻".len else if (std.mem.eql(u8, load, "delvar")) 1 else 0;
+    const unit: usize = if (std.mem.eql(u8, load, "zwjvar"))
+        "👩\u{200d}💻".len
+    else if (std.mem.eql(u8, load, "delvar"))
+        1
+    else
+        0;
     const varied = unit != 0;
     const full = line.items.len;
     try line.appendSlice(gpa, "\r\n");
 
-    var vt = try Vt.init(gpa, .{ .cols = cols, .rows = screen_rows, .scrollback_lines = rows_total + 1000 });
+    var vt = try Vt.init(gpa, .{
+        .cols = cols,
+        .rows = screen_rows,
+        .scrollback_lines = rows_total + 1000,
+    });
     defer vt.deinit();
     if (std.mem.eql(u8, load, "zwj") or std.mem.eql(u8, load, "zwjvar")) try vt.feed("\x1b[?2027h");
     for (0..rows_total) |row| {
@@ -67,7 +76,10 @@ pub fn main(init: std.process.Init) !void {
         try vt.feed("\r\n");
     }
 
-    const limits: Vt.PlainLimits = .{ .max_rows = Vt.plain_max_rows, .max_bytes = Vt.plain_max_bytes };
+    const limits: Vt.PlainLimits = .{
+        .max_rows = Vt.plain_max_rows,
+        .max_bytes = Vt.plain_max_bytes,
+    };
     const times = try gpa.alloc(u64, trials);
     defer gpa.free(times);
     const cpu = try gpa.alloc(u64, trials);
@@ -91,5 +103,18 @@ pub fn main(init: std.process.Init) !void {
     }
     std.mem.sort(u64, times, {}, std.sort.asc(u64));
     std.mem.sort(u64, cpu, {}, std.sort.asc(u64));
-    std.debug.print("load={s} rows={d} hash={x} wall_ms min={d} median={d} max={d} cpu_ms min={d} median={d} max={d}\n", .{ load, kept, hash, times[0] / 1_000_000, times[trials / 2] / 1_000_000, times[trials - 1] / 1_000_000, cpu[0] / 1_000_000, cpu[trials / 2] / 1_000_000, cpu[trials - 1] / 1_000_000 });
+    std.debug.print(
+        "load={s} rows={d} hash={x} wall_ms min={d} median={d} max={d} cpu_ms min={d} median={d} max={d}\n",
+        .{
+            load,
+            kept,
+            hash,
+            times[0] / 1_000_000,
+            times[trials / 2] / 1_000_000,
+            times[trials - 1] / 1_000_000,
+            cpu[0] / 1_000_000,
+            cpu[trials / 2] / 1_000_000,
+            cpu[trials - 1] / 1_000_000,
+        },
+    );
 }

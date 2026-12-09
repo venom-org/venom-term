@@ -1,5 +1,5 @@
 //! Grouped, selectable list with folded groups and one- or two-line rows
-//! (the venom agent list).
+//! (an agent list, for example).
 //!
 //! The caller owns the groups and items; the list owns only its cursor and
 //! scroll position. `folded` lives on the caller's `Group`, so folding
@@ -11,6 +11,7 @@ const Surface = @import("../surface.zig").Surface;
 const Theme = @import("theme.zig").Theme;
 const Role = @import("theme.zig").Role;
 const text = @import("text.zig");
+const testing = @import("testing.zig");
 const Span = text.Span;
 const keys = @import("keys.zig");
 const Key = @import("types").Input.Key;
@@ -213,7 +214,9 @@ pub const GroupedList = struct {
                         self.toggle(groups, g);
                         return .{ .toggled = g };
                     },
-                    .item => |it| if (again) return .{ .activated = .{ .group = it.group, .index = it.index } },
+                    .item => |it| if (again) return .{
+                        .activated = .{ .group = it.group, .index = it.index },
+                    },
                 }
             },
             else => return null,
@@ -230,24 +233,34 @@ pub const GroupedList = struct {
 
     /// Keeps the cursor visible and the list bottom-aligned when it shrinks.
     fn scroll(self: *GroupedList, groups: []const Group, height: usize) void {
-        const n = entryCount(groups);
-        if (n == 0) return;
-        if (self.top > self.cursor) self.top = self.cursor;
-        while (self.top < self.cursor) {
-            var rows: usize = 0;
-            for (self.top..self.cursor + 1) |i| rows += self.entryHeight(groups, i);
-            if (rows <= height) break;
-            self.top += 1;
-        }
-        while (self.top > 0) {
-            var rows: usize = 0;
-            for (self.top - 1..n) |i| rows += self.entryHeight(groups, i);
-            if (rows > height) break;
-            self.top -= 1;
-        }
+        const Entries = struct {
+            list: *const GroupedList,
+            groups: []const Group,
+
+            fn lines(e: @This(), i: usize) usize {
+                return e.list.entryHeight(e.groups, i);
+            }
+        };
+        self.top = scrollTop(
+            .{
+                .top = self.top,
+                .selected = self.cursor,
+                .count = entryCount(groups),
+                .room = height,
+            },
+            Entries{ .list = self, .groups = groups },
+            Entries.lines,
+        );
     }
 
-    pub fn draw(self: *GroupedList, surface: *Surface, region: Region, groups: []const Group, theme: *const Theme, focused: bool) !void {
+    pub fn draw(
+        self: *GroupedList,
+        surface: *Surface,
+        region: Region,
+        groups: []const Group,
+        theme: *const Theme,
+        focused: bool,
+    ) !void {
         self.page = region.height;
         self.area = region;
         if (region.width == 0 or region.height == 0) return;
@@ -262,9 +275,20 @@ pub const GroupedList = struct {
         while (i < n and y < bottom) : (i += 1) {
             const is_sel = i == self.cursor;
             const fill = if (is_sel) theme_overlay(blank, sel_style) else blank;
-            const opts: text.DrawOptions = .{ .overlay = if (is_sel) sel_style else null, .ellipsis = true, .fill = fill };
+            const opts: text.DrawOptions = .{
+                .overlay = if (is_sel) sel_style else null,
+                .ellipsis = true,
+                .fill = fill,
+            };
             // One-column gutter marks the cursor when the list is focused.
-            try surface.put(region.x, y, if (is_sel and focused) .{ .text = "▌", .style = theme.style(.accent) } else .{ .style = fill });
+            try surface.put(
+                region.x,
+                y,
+                if (is_sel and focused)
+                    .{ .text = "▌", .style = theme.style(.accent) }
+                else
+                    .{ .style = fill },
+            );
             const x = region.x + 1;
             const w = region.width -| 1;
             switch (entry(groups, i).?) {
@@ -292,12 +316,37 @@ pub const GroupedList = struct {
                     line_opts.fill = fill;
                     _ = try text.drawSpans(surface, x, y, title_w, &spans, theme, line_opts);
                     if (meta_w > 0) {
-                        _ = try text.drawText(surface, x + title_w, y, w - title_w - meta_w, "", .normal, theme, .{ .fill = fill });
-                        _ = try text.drawText(surface, x + w - meta_w, y, meta_w, item.meta, .muted, theme, opts);
+                        _ = try text.drawText(
+                            surface,
+                            x + title_w,
+                            y,
+                            w - title_w - meta_w,
+                            "",
+                            .normal,
+                            theme,
+                            .{ .fill = fill },
+                        );
+                        _ = try text.drawText(
+                            surface,
+                            x + w - meta_w,
+                            y,
+                            meta_w,
+                            item.meta,
+                            .muted,
+                            theme,
+                            opts,
+                        );
                     }
                     y += 1;
                     if (self.row_height >= 2 and y < bottom) {
-                        try surface.put(region.x, y, if (is_sel and focused) .{ .text = "▌", .style = theme.style(.accent) } else .{ .style = fill });
+                        try surface.put(
+                            region.x,
+                            y,
+                            if (is_sel and focused)
+                                .{ .text = "▌", .style = theme.style(.accent) }
+                            else
+                                .{ .style = fill },
+                        );
                         var detail: [16]Span = undefined;
                         detail[0] = .{ .text = "  " };
                         const dn = @min(item.detail.len, detail.len - 1);
@@ -311,9 +360,63 @@ pub const GroupedList = struct {
                 },
             }
         }
-        if (y < bottom) try surface.clear(.{ .x = region.x, .y = y, .width = region.width, .height = bottom - y }, blank);
+        if (y < bottom) try surface.clear(
+            .{ .x = region.x, .y = y, .width = region.width, .height = bottom - y },
+            blank,
+        );
     }
 };
+
+/// What `scrollTop` keeps in view.
+pub const Scroll = struct {
+    /// The first row shown so far.
+    top: usize,
+    /// The row that must show whole.
+    selected: usize,
+    /// Where to show from when scrolling up to the selection, for a header
+    /// right above it; at most `selected`. Null means `selected`.
+    first: ?usize = null,
+    /// Rows in the list.
+    count: usize,
+    /// Lines the list draws in.
+    room: usize,
+};
+
+/// The first row to draw, moved from `top` as little as it takes: up to
+/// `first` when the selection is above, down until the selection fits
+/// when it is below, and back up while the rows to the end leave lines
+/// empty. Row `i` takes `lines(context, i)` lines; `oneLine` for a list of
+/// one-line rows.
+pub fn scrollTop(
+    s: Scroll,
+    context: anytype,
+    comptime lines: fn (@TypeOf(context), usize) usize,
+) usize {
+    if (s.count == 0) return 0;
+    const selected = @min(s.selected, s.count - 1);
+    const first = @min(s.first orelse selected, selected);
+    var top = @min(s.top, first);
+    top = @max(top, fitFrom(selected, s.room, context, lines));
+    return @min(top, fitFrom(s.count - 1, s.room, context, lines));
+}
+
+/// For `scrollTop`: every row takes one line.
+pub fn oneLine(_: void, _: usize) usize {
+    return 1;
+}
+
+/// The first row from which the rows through `last` fit in `room` lines;
+/// `last` itself when even it does not fit.
+fn fitFrom(last: usize, room: usize, context: anytype, comptime lines: anytype) usize {
+    var from = last;
+    var used = lines(context, last);
+    while (from > 0) {
+        used += lines(context, from - 1);
+        if (used > room) break;
+        from -= 1;
+    }
+    return from;
+}
 
 fn theme_overlay(a: types.Style, b: types.Style) types.Style {
     return @import("theme.zig").overlay(a, b);
@@ -321,12 +424,34 @@ fn theme_overlay(a: types.Style, b: types.Style) types.Style {
 
 fn testGroups() [3]Group {
     const S = struct {
-        const needs = [_]Item{.{ .glyph = "▲", .glyph_role = .warn, .title = "venom-echo conformance", .meta = "1m", .detail = &.{.{ .text = "claude · venom-std · approve: zig build test" }} }};
-        const running = [_]Item{
-            .{ .glyph = "◆", .glyph_role = .info, .title = "widgets v0", .meta = "4m", .detail = &.{.{ .text = "codex · venom-term" }} },
-            .{ .glyph = "◆", .glyph_role = .info, .title = "pane stream", .meta = "9m", .bold = true },
+        const needs = [_]Item{
+            .{
+                .glyph = "▲",
+                .glyph_role = .warn,
+                .title = "proto-echo conformance",
+                .meta = "1m",
+                .detail = &.{.{ .text = "claude · proto-lib · approve: zig build test" }},
+            },
         };
-        const settled = [_]Item{.{ .glyph = "●", .glyph_role = .ok, .title = "ux-model", .meta = "2h" }};
+        const running = [_]Item{
+            .{
+                .glyph = "◆",
+                .glyph_role = .info,
+                .title = "widgets v0",
+                .meta = "4m",
+                .detail = &.{.{ .text = "codex · ui-toolkit" }},
+            },
+            .{
+                .glyph = "◆",
+                .glyph_role = .info,
+                .title = "pane stream",
+                .meta = "9m",
+                .bold = true,
+            },
+        };
+        const settled = [_]Item{
+            .{ .glyph = "●", .glyph_role = .ok, .title = "ux-model", .meta = "2h" },
+        };
     };
     return .{
         .{ .title = "Needs you", .items = &S.needs, .summary = "1" },
@@ -338,9 +463,41 @@ fn testGroups() [3]Group {
 fn expectRows(surface: *const Surface, rows: []const []const u8) !void {
     const a = std.testing.allocator;
     for (rows, 0..) |want, y| {
-        const got = try text.rowText(a, surface, @intCast(y));
+        const got = try testing.rowText(a, surface, @intCast(y));
         defer a.free(got);
         try std.testing.expectEqualStrings(want, got);
+    }
+}
+
+test "scrollTop follows the selection and keeps the view full" {
+    const Heights = struct {
+        fn lines(h: []const usize, i: usize) usize {
+            return h[i];
+        }
+    };
+    const h = [_]usize{ 1, 2, 2, 1, 3 };
+    const cases = [_]struct { s: Scroll, want: usize }{
+        // One-line rows: no move while visible; down to show it; up to it.
+        .{ .s = .{ .top = 2, .selected = 4, .count = 10, .room = 3 }, .want = 2 },
+        .{ .s = .{ .top = 2, .selected = 7, .count = 10, .room = 3 }, .want = 5 },
+        .{ .s = .{ .top = 5, .selected = 1, .count = 10, .room = 3 }, .want = 1 },
+        // A list that shrank: back up so no line is left empty.
+        .{ .s = .{ .top = 8, .selected = 9, .count = 10, .room = 4 }, .want = 6 },
+        .{ .s = .{ .top = 3, .selected = 0, .count = 0, .room = 4 }, .want = 0 },
+        .{ .s = .{ .top = 0, .selected = 2, .count = 5, .room = 0 }, .want = 2 },
+    };
+    for (cases) |c| try std.testing.expectEqual(c.want, scrollTop(c.s, {}, oneLine));
+    const tall = [_]struct { s: Scroll, want: usize }{
+        // Row 4 (3 lines) after row 3 (1 line) fills 4 lines.
+        .{ .s = .{ .top = 0, .selected = 4, .count = 5, .room = 4 }, .want = 3 },
+        // A row taller than the room still starts the view.
+        .{ .s = .{ .top = 0, .selected = 4, .count = 5, .room = 2 }, .want = 4 },
+        // Scrolling up shows the header above the selection.
+        .{ .s = .{ .top = 3, .selected = 2, .first = 1, .count = 5, .room = 5 }, .want = 1 },
+        .{ .s = .{ .top = 0, .selected = 2, .count = 5, .room = 100 }, .want = 0 },
+    };
+    for (tall) |c| {
+        try std.testing.expectEqual(c.want, scrollTop(c.s, @as([]const usize, &h), Heights.lines));
     }
 }
 
@@ -356,11 +513,11 @@ test "grouped list renders headers, two-line rows, meta and folded groups" {
     try list.draw(&surface, .{ .width = 30, .height = 9 }, &groups, &theme, true);
     try expectRows(&surface, &.{
         " ▾ Needs you  1",
-        "▌▲ venom-echo conformance   1m",
-        "▌  claude · venom-std · appro…",
+        "▌▲ proto-echo conformance   1m",
+        "▌  claude · proto-lib · appro…",
         " ▾ Running",
         " ◆ widgets v0               4m",
-        "   codex · venom-term",
+        "   codex · ui-toolkit",
         " ◆ pane stream              9m",
         "",
         " ▸ Settled",
@@ -381,27 +538,47 @@ test "keys move the cursor, fold and unfold groups, and scroll" {
     var list: GroupedList = .{};
     const down = keys.testNamed(.down);
     try std.testing.expectEqual(Action.moved, list.handleKey(&groups, down).?);
-    try std.testing.expectEqual(Selection{ .item = .{ .group = 0, .index = 0 } }, list.selected(&groups).?);
+    try std.testing.expectEqual(
+        Selection{ .item = .{ .group = 0, .index = 0 } },
+        list.selected(&groups).?,
+    );
     // ← on an item jumps to its header; ← again folds it.
     _ = list.handleKey(&groups, keys.testNamed(.left));
     try std.testing.expectEqual(Selection{ .group = 0 }, list.selected(&groups).?);
-    try std.testing.expectEqual(Action{ .toggled = 0 }, list.handleKey(&groups, keys.testNamed(.left)).?);
+    try std.testing.expectEqual(
+        Action{ .toggled = 0 },
+        list.handleKey(&groups, keys.testNamed(.left)).?,
+    );
     try std.testing.expect(groups[0].folded);
     // End selects the folded "Settled" header; Enter unfolds it.
     _ = list.handleKey(&groups, keys.testNamed(.end));
     try std.testing.expectEqual(Selection{ .group = 2 }, list.selected(&groups).?);
-    try std.testing.expectEqual(Action{ .toggled = 2 }, list.handleKey(&groups, keys.testNamed(.enter)).?);
+    try std.testing.expectEqual(
+        Action{ .toggled = 2 },
+        list.handleKey(&groups, keys.testNamed(.enter)).?,
+    );
     _ = list.handleKey(&groups, down);
-    try std.testing.expectEqual(Selection{ .item = .{ .group = 2, .index = 0 } }, list.selected(&groups).?);
+    try std.testing.expectEqual(
+        Selection{ .item = .{ .group = 2, .index = 0 } },
+        list.selected(&groups).?,
+    );
     try std.testing.expect(list.handleKey(&groups, keys.testKey('x', .{})) == null);
     // A 4-row viewport scrolls to keep the two-line cursor row visible.
     try list.draw(&surface, .{ .width = 24, .height = 4 }, &groups, &theme, false);
     try expectRows(&surface, &.{ " ▾ Settled", " ● ux-model           2h", "", "" });
-    try std.testing.expectEqual(Action{ .activated = .{ .group = 2, .index = 0 } }, list.handleKey(&groups, keys.testNamed(.enter)).?);
+    try std.testing.expectEqual(
+        Action{ .activated = .{ .group = 2, .index = 0 } },
+        list.handleKey(&groups, keys.testNamed(.enter)).?,
+    );
     // Home scrolls back up.
     _ = list.handleKey(&groups, keys.testNamed(.home));
     try list.draw(&surface, .{ .width = 24, .height = 4 }, &groups, &theme, false);
-    try expectRows(&surface, &.{ " ▸ Needs you  1", " ▾ Running", " ◆ widgets v0         4m", "   codex · venom-term" });
+    try expectRows(&surface, &.{
+        " ▸ Needs you  1",
+        " ▾ Running",
+        " ◆ widgets v0         4m",
+        "   codex · ui-toolkit",
+    });
 }
 
 test "mouse wheel moves the cursor and clicks select, fold and activate" {
@@ -416,17 +593,32 @@ test "mouse wheel moves the cursor and clicks select, fold and activate" {
     try list.draw(&surface, region, &groups, &theme, true);
     // Outside the drawn region nothing happens.
     try std.testing.expect(list.handleMouse(&groups, keys.testMouse(0, 0, .left)) == null);
-    try std.testing.expectEqual(Action.moved, list.handleMouse(&groups, keys.testMouse(5, 4, .wheel_down)).?);
+    try std.testing.expectEqual(
+        Action.moved,
+        list.handleMouse(&groups, keys.testMouse(5, 4, .wheel_down)).?,
+    );
     try std.testing.expectEqual(@as(usize, 1), list.cursor);
     _ = list.handleMouse(&groups, keys.testMouse(5, 4, .wheel_up));
     try std.testing.expectEqual(@as(usize, 0), list.cursor);
     // Rows: 0 header, 1-2 item, 3 header, 4-5 item, 6-7 item. Clicking the
     // detail line (row 5) of "widgets v0" selects it; again activates it.
-    try std.testing.expectEqual(Action.moved, list.handleMouse(&groups, keys.testMouse(5, 1 + 5, .left)).?);
-    try std.testing.expectEqual(Selection{ .item = .{ .group = 1, .index = 0 } }, list.selected(&groups).?);
-    try std.testing.expectEqual(Action{ .activated = .{ .group = 1, .index = 0 } }, list.handleMouse(&groups, keys.testMouse(5, 1 + 4, .left)).?);
+    try std.testing.expectEqual(
+        Action.moved,
+        list.handleMouse(&groups, keys.testMouse(5, 1 + 5, .left)).?,
+    );
+    try std.testing.expectEqual(
+        Selection{ .item = .{ .group = 1, .index = 0 } },
+        list.selected(&groups).?,
+    );
+    try std.testing.expectEqual(
+        Action{ .activated = .{ .group = 1, .index = 0 } },
+        list.handleMouse(&groups, keys.testMouse(5, 1 + 4, .left)).?,
+    );
     // Clicking a header folds it.
-    try std.testing.expectEqual(Action{ .toggled = 0 }, list.handleMouse(&groups, keys.testMouse(3, 1, .left)).?);
+    try std.testing.expectEqual(
+        Action{ .toggled = 0 },
+        list.handleMouse(&groups, keys.testMouse(3, 1, .left)).?,
+    );
     try std.testing.expect(groups[0].folded);
     try std.testing.expectEqual(Selection{ .group = 0 }, list.selected(&groups).?);
     // Below the last entry is empty space.
