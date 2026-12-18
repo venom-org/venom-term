@@ -89,7 +89,8 @@ pub fn lift(terminal: c.GhosttyTerminal) Error!void {
 }
 
 /// The configured line count `terminal` carries, or null for no limit.
-fn configured(terminal: c.GhosttyTerminal) ?usize {
+/// Read the line limit back only through this: libghostty holds it tagged.
+pub fn configured(terminal: c.GhosttyTerminal) ?usize {
     var value: usize = 0;
     const key = c.GHOSTTY_TERMINAL_DATA_SCROLLBACK_MAX_LINES;
     if (c.ghostty_terminal_get(terminal, key, &value) != c.GHOSTTY_SUCCESS) return null;
@@ -111,26 +112,28 @@ pub fn byteLimit(lines: usize, rows: usize, page: PageGeometry) ?usize {
 }
 
 /// Page geometry depends only on the width and the libghostty build, so
-/// every Vt shares it. A slot packs `cols << 16 | rows` and holds one width
-/// at a time; `too_tall` marks a width whose page holds the tallest
-/// terminal. Racing writers store the same value.
-var page_rows: [64]std.atomic.Value(u32) = @splat(.init(0));
-var page_bytes: std.atomic.Value(usize) = .init(0);
+/// every Vt shares it. Most widths have pool pages of one size, but a width
+/// too wide for a pool page gets heap pages sized for it, so a slot keeps
+/// both: `cols << 48 | rows << 32 | bytes`, one width at a time. Rows of
+/// `too_tall` mark a width whose page holds the tallest terminal; a page
+/// over 4 GiB is not cached. Racing writers store the same value.
+var page_cache: [64]std.atomic.Value(u64) = @splat(.init(0));
 const too_tall = std.math.maxInt(u16);
 
 /// The page geometry at `cols` columns, measured on first use.
-fn geometry(cols: u16) Error!?PageGeometry {
-    const slot = &page_rows[cols % page_rows.len];
+pub fn geometry(cols: u16) Error!?PageGeometry {
+    const slot = &page_cache[cols % page_cache.len];
     const entry = slot.load(.monotonic);
-    const bytes = page_bytes.load(.monotonic);
-    if (entry >> 16 == cols and bytes != 0) {
-        const rows: u16 = @truncate(entry);
+    if (entry != 0 and entry >> 48 == cols) {
+        const rows: u16 = @truncate(entry >> 32);
+        const bytes: u32 = @truncate(entry);
         return if (rows == too_tall) null else .{ .rows = rows, .bytes = bytes };
     }
     const page = try measure(cols);
     const rows: u16 = if (page) |g| @intCast(g.rows) else too_tall;
-    if (page) |g| page_bytes.store(g.bytes, .monotonic);
-    if (page != null or bytes != 0) slot.store(@as(u32, cols) << 16 | rows, .monotonic);
+    const bytes = if (page) |g| g.bytes else 0;
+    if (bytes <= std.math.maxInt(u32))
+        slot.store(@as(u64, cols) << 48 | @as(u64, rows) << 32 | bytes, .monotonic);
     return page;
 }
 
@@ -190,6 +193,16 @@ test byteLimit {
     for (cases) |case| {
         try std.testing.expectEqual(case.want, byteLimit(case.lines, case.rows, page));
     }
+}
+
+test "the page cache keeps each width's geometry" {
+    // 80 and 144 share a slot; 200 has its own.
+    for ([_]u16{ 80, 200, 144, 80, 200 }) |cols| {
+        try std.testing.expectEqual(try measure(cols), try geometry(cols));
+    }
+    const narrow = (try geometry(80)).?;
+    const wide = (try geometry(200)).?;
+    try std.testing.expect(narrow.rows > wide.rows);
 }
 
 test "a flood keeps at least the configured history, trimmed by bytes" {
