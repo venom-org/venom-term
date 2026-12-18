@@ -6,6 +6,7 @@ const std = @import("std");
 const c = @import("ghostty_c");
 const Vt = @import("root.zig").Vt;
 const History = @import("streamed.zig").History;
+const scrollback = @import("scrollback.zig");
 
 pub const Error = error{
     OutOfMemory,
@@ -60,8 +61,14 @@ pub const Impl = struct {
     epoch: u64 = 1,
     oldest: u64 = 0,
     anchor_abs: u64 = 0,
+    /// How many rows output may push the anchor into history before the
+    /// anchor must be read again (`feed.zig` explains the bound).
+    anchor_room: u64 = 1,
     reset_seen: bool = false,
     since_ground: usize = 0,
+    /// The parser may be inside an OSC string: false only once a feed saw
+    /// it at ground and no OSC start since. Unknown after a restore.
+    maybe_osc: bool = true,
     history: ?*History = null,
     callbacks: Vt.Callbacks,
     // Set when a clipboard read returns unanswered: libghostty then answers
@@ -192,6 +199,55 @@ pub const Impl = struct {
         else
             try check(c.ghostty_tracked_grid_ref_set(self.anchor, self.terminal, pt));
         self.anchor_abs = self.oldest + y;
+        self.anchor_room = self.anchorRoom();
+    }
+    /// How far the screen may scroll before libghostty can trim the
+    /// anchor's page. It trims whole pages, oldest first, never the page
+    /// holding the top of the active area, by one of two limits
+    /// (`scrollback.zig` sets them):
+    ///
+    /// - The byte limit, when one is set (the line limit is then out of
+    ///   reach): one page each time a new page would pass it. Before the
+    ///   anchor's page goes, every page that still fits under the limit and
+    ///   every page above the anchor's must be used up, so the screen may
+    ///   start that many new pages but one (the last may be nearly full).
+    ///   Pages hold at most a standard page's rows at this width, and new
+    ///   ones at least half of that (styles and graphemes shrink a page,
+    ///   never that far in practice); were one to hold fewer, the anchor
+    ///   would be lost and the rows renumbered, never misnumbered.
+    /// - Otherwise the line limit, while history holds more rows than it:
+    ///   the anchor, `y` rows into its page, goes only once its page is the
+    ///   oldest, so it survives `limit - y` rows. A page never holds more
+    ///   rows than the smallest limit libghostty allows, so one row is
+    ///   always safe.
+    ///
+    /// The alternate screen keeps no history: it scrolls in place and the
+    /// anchor stays at its top.
+    fn anchorRoom(self: *Impl) u64 {
+        const unlimited = std.math.maxInt(u64);
+        const screen = self.get(c.GhosttyTerminalScreen, c.GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN);
+        if (screen == c.GHOSTTY_TERMINAL_SCREEN_ALTERNATE) return unlimited;
+        var ref: c.GhosttyGridRef = std.mem.zeroes(c.GhosttyGridRef);
+        if (c.ghostty_tracked_grid_ref_snapshot(self.anchor, &ref) != c.GHOSTTY_SUCCESS) return 1;
+        var bytes: usize = 0;
+        if (c.ghostty_terminal_get(
+            self.terminal,
+            c.GHOSTTY_TERMINAL_DATA_SCROLLBACK_MAX_BYTES,
+            &bytes,
+        ) != c.GHOSTTY_SUCCESS) {
+            const lines = scrollback.configured(self.terminal) orelse return unlimited;
+            return @max(1, lines -| ref.y);
+        }
+        const cols = self.get(u16, c.GHOSTTY_TERMINAL_DATA_COLS);
+        const page = (scrollback.geometry(cols) catch null) orelse return 1;
+        // Pages counted at no less than the mean size libghostty holds.
+        const memory = scrollback.usage(self.terminal);
+        const held = memory.primary_virtual_bytes;
+        const size = @max(page.bytes, held / @max(1, memory.primary_pages), 1);
+        const unused = (bytes -| held) / size;
+        const history = self.get(usize, c.GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS);
+        const above = (history -| ref.y) / page.rows;
+        return @max(1, ((unused + above) -| 1) * (page.rows / 2));
     }
     const color_options = [_]c.GhosttyTerminalOption{
         c.GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND,
