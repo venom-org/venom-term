@@ -32,7 +32,8 @@ daemons import the separate `vt` module with the `headless` build option. Both
 use Venom-owned types.
 `Host` gives a small full-screen program its terminal: raw mode, events,
 suspend and restore ([guide](docs/API.md#host-a-small-full-screen-programs-terminal)).
-`widgets` draws layout, boxes, a grouped list and text input into a Surface
+`widgets` draws layout, boxes, a grouped list, text input and a completion
+dropdown (with a directory-path source) into a Surface
 ([guide](docs/API.md#widgets-v0)). `theme` holds the colour themes: the brand's
 `trve` (dark, default) and `bone` (light), plus built-ins ported from
 Catppuccin, Tokyo Night, gruvbox and Rosé Pine, read and written as JSON and

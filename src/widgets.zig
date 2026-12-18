@@ -1,7 +1,7 @@
 //! Widgets v0 for product TUIs: layout, boxes, a grouped list, text
-//! input and focus routing. Every widget draws into a `Surface` and takes
-//! `Input.Key`s (and `Input.Mouse` events), so it runs headless in tests;
-//! no backend type crosses this API.
+//! input with a completion dropdown, and focus routing. Every widget
+//! draws into a `Surface` and takes `Input.Key`s (and `Input.Mouse`
+//! events), so it runs headless in tests; no backend type crosses this API.
 pub const theme = @import("widgets/theme.zig");
 pub const Theme = theme.Theme;
 pub const Role = theme.Role;
@@ -16,6 +16,10 @@ pub const list = @import("widgets/list.zig");
 pub const GroupedList = list.GroupedList;
 pub const input = @import("widgets/input.zig");
 pub const TextInput = input.TextInput;
+pub const completion = @import("widgets/completion.zig");
+pub const CompletionDropdown = completion.Dropdown;
+pub const dir_source = @import("widgets/dir_source.zig");
+pub const DirSource = dir_source.DirSource;
 /// Test support: reading back what a widget drew.
 pub const testing = @import("widgets/testing.zig");
 
@@ -28,4 +32,6 @@ test {
     _ = keys;
     _ = list;
     _ = input;
+    _ = completion;
+    _ = dir_source;
 }

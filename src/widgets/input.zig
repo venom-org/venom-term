@@ -100,6 +100,17 @@ pub const TextInput = struct {
         self.recall = null;
     }
 
+    /// Replaces the bytes `from..to` with `bytes` (cleaned as by `insert`)
+    /// and puts the cursor after them. Both ends are clamped to the text.
+    pub fn replace(self: *TextInput, from: usize, to: usize, bytes: []const u8) !void {
+        const end = @min(to, self.buf.items.len);
+        const start = @min(from, end);
+        self.buf.replaceRangeAssumeCapacity(start, end - start, "");
+        self.cursor = start;
+        self.recall = null;
+        try self.insert(bytes);
+    }
+
     fn prevBoundary(self: *const TextInput, pos: usize) usize {
         if (pos == 0) return 0;
         const s = self.buf.items;
