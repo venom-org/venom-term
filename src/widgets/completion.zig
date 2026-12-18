@@ -4,10 +4,11 @@
 //!
 //! The dropdown is generic over a `Source`, which turns the input's text
 //! and cursor into candidates and the span of text they replace
-//! (`DirSource` completes directory paths). It does not own the input: the
-//! caller routes each key to `handleKey` first and, when it returns null,
-//! to the input, then calls `refresh` after the input reports `edited`
-//! (typing refilters and reopens the list) and `close` after `moved`:
+//! (`PathSource` completes directory and file paths). It does not own the
+//! input: the caller routes each key to `handleKey` first and, when it
+//! returns null, to the input, then calls `refresh` after the input
+//! reports `edited` (typing refilters and reopens the list) and `close`
+//! after `moved`:
 //!
 //! ```zig
 //! if (try dropdown.handleKey(&input, key) == null) {

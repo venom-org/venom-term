@@ -106,11 +106,11 @@ pub const Options = struct {
     kind: Kind = .dirs,
 };
 
-pub const DirSource = struct {
+pub const PathSource = struct {
     fs: Fs,
     opts: Options = .{},
 
-    pub fn source(self: *const DirSource) completion.Source {
+    pub fn source(self: *const PathSource) completion.Source {
         return .{ .ctx = self, .completeFn = complete };
     }
 
@@ -120,7 +120,7 @@ pub const DirSource = struct {
         text: []const u8,
         cursor: usize,
     ) Allocator.Error!Completion {
-        const self: *const DirSource = @ptrCast(@alignCast(ctx));
+        const self: *const PathSource = @ptrCast(@alignCast(ctx));
         return self.candidates(arena, text, @min(cursor, text.len));
     }
 
@@ -128,7 +128,7 @@ pub const DirSource = struct {
     /// the typed tail and, after the cursor, the rest of that name up to and
     /// including its `/`. Directories end with `/`, files don't.
     pub fn candidates(
-        self: *const DirSource,
+        self: *const PathSource,
         arena: Allocator,
         text: []const u8,
         cursor: usize,
@@ -184,7 +184,7 @@ pub const DirSource = struct {
     /// The directory to list for the typed parent (`""`, `~/`, `a/b/`, …),
     /// or null when it can't be expanded (`~user/`, or `~/` with no home).
     fn expand(
-        self: *const DirSource,
+        self: *const PathSource,
         arena: Allocator,
         parent: []const u8,
     ) Allocator.Error!?[]const u8 {
@@ -281,7 +281,7 @@ test "candidates: expansion, filtering, hidden entries and unreadable parents" {
         );
         const at = std.mem.indexOfScalar(u8, case.text, '|').?;
         const text = try std.mem.concat(arena, u8, &.{ case.text[0..at], case.text[at + 1 ..] });
-        const src: DirSource = .{
+        const src: PathSource = .{
             .fs = tree.fs(),
             .opts = .{ .home = case.home, .cwd = "/work", .kind = case.kind },
         };
@@ -294,7 +294,7 @@ test "candidates: expansion, filtering, hidden entries and unreadable parents" {
 test "candidates replace the typed tail and the rest of its name" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
-    const src: DirSource = .{ .fs = tree.fs(), .opts = .{ .home = "/home/u" } };
+    const src: PathSource = .{ .fs = tree.fs(), .opts = .{ .home = "/home/u" } };
     const Case = struct { text: []const u8, cursor: usize, start: usize, end: usize };
     const cases = [_]Case{
         .{ .text = "~/sr", .cursor = 4, .start = 2, .end = 4 },
@@ -313,7 +313,7 @@ test "candidates replace the typed tail and the rest of its name" {
 test "the limit applies after sorting" {
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
-    const src: DirSource = .{ .fs = tree.fs(), .opts = .{ .home = "/home/u", .limit = 2 } };
+    const src: PathSource = .{ .fs = tree.fs(), .opts = .{ .home = "/home/u", .limit = 2 } };
     const got = try src.candidates(arena_state.allocator(), "~/src/", 6);
     try std.testing.expectEqual(@as(usize, 2), got.items.len);
     try std.testing.expectEqualStrings("venom/", got.items[0]);
@@ -322,7 +322,7 @@ test "the limit applies after sorting" {
 
 test "in the dropdown: ~/ lists the home, Tab accepts and lists the children" {
     const a = std.testing.allocator;
-    const src: DirSource = .{ .fs = tree.fs(), .opts = .{ .home = "/home/u" } };
+    const src: PathSource = .{ .fs = tree.fs(), .opts = .{ .home = "/home/u" } };
     var input = TextInput.init(a, .{});
     defer input.deinit();
     var dropdown = completion.Dropdown.init(a, src.source(), .{});
@@ -371,7 +371,7 @@ test "Disk lists directories and symlinks to them, and files only with .all" {
     const arena = arena_state.allocator();
     const root = try tmp.dir.realPathFileAlloc(io, ".", arena);
     const disk: Disk = .{ .io = io };
-    const src: DirSource = .{ .fs = disk.fs(), .opts = .{ .home = root } };
+    const src: PathSource = .{ .fs = disk.fs(), .opts = .{ .home = root } };
 
     const top = try src.candidates(arena, "~/", 2);
     try std.testing.expectEqualStrings("link/ one/ two/", try std.mem.join(arena, " ", top.items));
@@ -382,7 +382,7 @@ test "Disk lists directories and symlinks to them, and files only with .all" {
     const file = try src.candidates(arena, "~/file/", 7);
     try std.testing.expectEqual(@as(usize, 0), file.items.len);
 
-    const all: DirSource = .{ .fs = disk.fs(), .opts = .{ .home = root, .kind = .all } };
+    const all: PathSource = .{ .fs = disk.fs(), .opts = .{ .home = root, .kind = .all } };
     const every = try all.candidates(arena, "~/", 2);
     try std.testing.expectEqualStrings(
         "file filelink link/ one/ two/",

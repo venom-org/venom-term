@@ -593,7 +593,7 @@ Widgets keep only view state (cursor, scroll); the caller owns the data.
 | `list.scrollTop` | For a product's own scrolling list: `scrollTop(Scroll{top, selected, first, count, room}, context, lines)` returns the first row to draw, moved from `top` as little as it takes so the selected row shows whole (`first` scrolls up to a header above it). Row `i` takes `lines(context, i)` lines; `oneLine` for one-line rows. |
 | `TextInput` | Single- or multi-line, grapheme-aware editing, readline keys, history with draft restore, prompt and placeholder, horizontal or vertical scroll, terminal cursor placement. `handleKey` returns `edited`, `moved` or `submit`; `submit()` returns the text and records history. `replace(from, to, bytes)` swaps a byte range and puts the cursor after it. |
 | `CompletionDropdown` | A list of candidates under a single-line `TextInput` (above it when there is no room below), the typed part highlighted, at most `max_rows` rows, scrolled to the selection. Generic over a `completion.Source`, which turns the input's text and cursor into candidates and the byte span they replace. It doesn't own the input: route each key to `handleKey(&input, key)` first, then to the input; call `refresh(&input)` after the input reports `edited` (typing refilters and reopens the list) and `close()` after `moved`. While open: ↑↓ and Ctrl-P/N move, Tab completes the candidates' common prefix or accepts the selection (and refreshes, so the next level shows), Esc closes the list but not the form. While closed every key is the caller's, so Tab still moves focus. `handleKey` returns `moved`, `edited` or `closed`; `accept(&input)` takes the selection, for a form that wants Enter to. Draw it last, with the input's region. |
-| `DirSource` | A completion source for paths: directories only by default, directories and files with `.kind = .all`. `~` and `~/` expand against `home`, the entries in the typed parent whose names start with the typed tail are listed (dot entries only when the tail starts with `.`), sorted by name and capped at `limit`. A directory ends in `/`, so accepting it lists the next level; a file has no suffix and is no longer offered once its whole name is typed. Relative paths resolve against `cwd` when set. A missing or unreadable parent gives no candidates, never an error. The filesystem sits behind `dir_source.Fs`: `dir_source.Disk{ .io = io }` reads the real one (a symlink counts as what it points at; a broken one is left out), and `testing.FakeTree` is a fake tree for tests (`children` are its directories, `files` its files). |
+| `PathSource` | A completion source for paths: directories only by default, directories and files with `.kind = .all`. `~` and `~/` expand against `home`, the entries in the typed parent whose names start with the typed tail are listed (dot entries only when the tail starts with `.`), sorted by name and capped at `limit`. A directory ends in `/`, so accepting it lists the next level; a file has no suffix and is no longer offered once its whole name is typed. Relative paths resolve against `cwd` when set. A missing or unreadable parent gives no candidates, never an error. The filesystem sits behind `path_source.Fs`: `path_source.Disk{ .io = io }` reads the real one (a symlink counts as what it points at; a broken one is left out), and `testing.FakeTree` is a fake tree for tests (`children` are its directories, `files` its files). |
 | `FocusRing`, `keys` | Tab/Shift-Tab focus between widgets, `handleMouse(mouse, regions)` for click-to-focus (it returns the index hit), and key matchers (`pressed`, `named`, `namedAny`, `char`, `ctrl`, `alt`; releases never match). Widgets return null for keys they don't use, so a product routes: focused widget first, then its own bindings, then the ring. |
 
 Mouse handlers hit-test against the region of the widget's last draw (`area`),
@@ -604,11 +604,11 @@ offer every event to each widget, or route by `layout.hit(region, x, y)`.
 `CompletionDropdown.init(gpa, source, opts)`:
 
 ```zig
-var disk: widgets.dir_source.Disk = .{ .io = io };
-var dirs: widgets.DirSource = .{ .fs = disk.fs(), .opts = .{ .home = home } };
+var disk: widgets.path_source.Disk = .{ .io = io };
+var paths: widgets.PathSource = .{ .fs = disk.fs(), .opts = .{ .home = home } };
 // A file field would list files too: `.opts = .{ .home = home, .kind = .all }`.
 var cwd_line = widgets.TextInput.init(gpa, .{});
-var dropdown = widgets.CompletionDropdown.init(gpa, dirs.source(), .{});
+var dropdown = widgets.CompletionDropdown.init(gpa, paths.source(), .{});
 // On a key:
 if (try dropdown.handleKey(&cwd_line, key) == null) {
     if (try cwd_line.handleKey(key)) |action| switch (action) {

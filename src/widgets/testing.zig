@@ -1,10 +1,10 @@
 //! Test support for programs that draw on a `Surface`: reading back what
-//! was drawn, and a fake directory tree for `DirSource`. No tests live
+//! was drawn, and a fake directory tree for `PathSource`. No tests live
 //! here.
 const std = @import("std");
 const Surface = @import("../surface.zig").Surface;
-const dir_source = @import("path_source.zig");
-const Fs = dir_source.Fs;
+const path_source = @import("path_source.zig");
+const Fs = path_source.Fs;
 
 /// The text of one surface row, wide tails skipped, trailing blanks
 /// trimmed. Caller frees.
@@ -20,7 +20,7 @@ pub fn rowText(gpa: std.mem.Allocator, surface: *const Surface, y: u16) ![]u8 {
     return out.toOwnedSlice(gpa);
 }
 
-/// A directory tree in memory, for `DirSource` in tests. A path that is
+/// A directory tree in memory, for `PathSource` in tests. A path that is
 /// not listed does not exist.
 pub const FakeTree = struct {
     dirs: []const Dir,
@@ -44,15 +44,15 @@ pub const FakeTree = struct {
         ctx: *const anyopaque,
         arena: std.mem.Allocator,
         path: []const u8,
-        kind: dir_source.Kind,
-    ) anyerror![]const dir_source.Entry {
+        kind: path_source.Kind,
+    ) anyerror![]const path_source.Entry {
         const self: *const FakeTree = @ptrCast(@alignCast(ctx));
         const trimmed = std.mem.trimEnd(u8, path, "/");
         const want = if (trimmed.len == 0 and path.len > 0) "/" else trimmed;
         for (self.dirs) |dir| {
             if (!std.mem.eql(u8, dir.path, want)) continue;
             if (!dir.readable) return error.AccessDenied;
-            var entries: std.ArrayList(dir_source.Entry) = .empty;
+            var entries: std.ArrayList(path_source.Entry) = .empty;
             for (dir.children) |name| try entries.append(arena, .{ .name = name, .dir = true });
             if (kind == .all) for (dir.files) |name| {
                 try entries.append(arena, .{ .name = name, .dir = false });
