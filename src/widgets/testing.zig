@@ -3,7 +3,8 @@
 //! here.
 const std = @import("std");
 const Surface = @import("../surface.zig").Surface;
-const Fs = @import("dir_source.zig").Fs;
+const dir_source = @import("dir_source.zig");
+const Fs = dir_source.Fs;
 
 /// The text of one surface row, wide tails skipped, trailing blanks
 /// trimmed. Caller frees.
@@ -29,26 +30,34 @@ pub const FakeTree = struct {
         path: []const u8,
         /// The names of the directories in it.
         children: []const []const u8 = &.{},
+        /// The names of the files in it.
+        files: []const []const u8 = &.{},
         /// False: listing it fails as with no permission.
         readable: bool = true,
     };
 
     pub fn fs(self: *const FakeTree) Fs {
-        return .{ .ctx = self, .listDirsFn = listDirs };
+        return .{ .ctx = self, .listFn = list };
     }
 
-    fn listDirs(
+    fn list(
         ctx: *const anyopaque,
-        _: std.mem.Allocator,
+        arena: std.mem.Allocator,
         path: []const u8,
-    ) anyerror![]const []const u8 {
+        kind: dir_source.Kind,
+    ) anyerror![]const dir_source.Entry {
         const self: *const FakeTree = @ptrCast(@alignCast(ctx));
         const trimmed = std.mem.trimEnd(u8, path, "/");
         const want = if (trimmed.len == 0 and path.len > 0) "/" else trimmed;
         for (self.dirs) |dir| {
             if (!std.mem.eql(u8, dir.path, want)) continue;
             if (!dir.readable) return error.AccessDenied;
-            return dir.children;
+            var entries: std.ArrayList(dir_source.Entry) = .empty;
+            for (dir.children) |name| try entries.append(arena, .{ .name = name, .dir = true });
+            if (kind == .all) for (dir.files) |name| {
+                try entries.append(arena, .{ .name = name, .dir = false });
+            };
+            return entries.items;
         }
         return error.FileNotFound;
     }

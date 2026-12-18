@@ -1,10 +1,12 @@
-//! A completion source for directory paths, for `completion.Dropdown`.
+//! A completion source for paths, for `completion.Dropdown`: directories
+//! only (the default), or directories and files (`Options.kind = .all`).
 //!
 //! It completes the path before the cursor: `~` and `~/` expand against a
-//! given home, the directories in the typed parent whose names start with
-//! the typed tail are listed (dot directories only when the tail starts
-//! with `.`), sorted and capped, each with a trailing `/` so accepting one
-//! lists the next level at once. A parent that is missing or unreadable
+//! given home, the entries in the typed parent whose names start with the
+//! typed tail are listed (dot entries only when the tail starts with `.`),
+//! sorted and capped. A directory ends with `/`, so accepting one lists the
+//! next level at once; a file has no suffix, and once its whole name is
+//! typed it is no longer offered. A parent that is missing or unreadable
 //! gives no candidates, never an error.
 //!
 //! The filesystem sits behind `Fs`, so tests can list a fake tree
@@ -17,57 +19,78 @@ const testing = @import("testing.zig");
 const keys = @import("keys.zig");
 const TextInput = @import("input.zig").TextInput;
 
-/// Lists the directories in a directory.
+/// What a source lists.
+pub const Kind = enum {
+    /// Directories only.
+    dirs,
+    /// Directories and files (any entry that is not a directory).
+    all,
+};
+
+/// One entry of a listed directory.
+pub const Entry = struct {
+    name: []const u8,
+    /// A directory, or a symlink to one.
+    dir: bool,
+};
+
+/// Lists the entries of a directory.
 pub const Fs = struct {
     ctx: *const anyopaque,
-    /// The names of the directories in `path` (symlinks to directories
-    /// count), in any order, allocated in `arena`. `path` is as typed
-    /// after `~` expansion: absolute or relative, maybe with a trailing `/`.
-    listDirsFn: *const fn (
+    /// The entries of `path` that `kind` asks for, in any order, allocated
+    /// in `arena`: its directories (symlinks to directories count) and,
+    /// for `.all`, its other entries too. `path` is as typed after `~`
+    /// expansion: absolute or relative, maybe with a trailing `/`.
+    listFn: *const fn (
         ctx: *const anyopaque,
         arena: Allocator,
         path: []const u8,
-    ) anyerror![]const []const u8,
+        kind: Kind,
+    ) anyerror![]const Entry,
 
-    pub fn listDirs(self: Fs, arena: Allocator, path: []const u8) anyerror![]const []const u8 {
-        return self.listDirsFn(self.ctx, arena, path);
+    pub fn list(self: Fs, arena: Allocator, path: []const u8, kind: Kind) anyerror![]const Entry {
+        return self.listFn(self.ctx, arena, path, kind);
     }
 };
 
 /// The real filesystem. Relative paths resolve against the process's
-/// working directory.
+/// working directory. A symlink is listed as what it points at; one that
+/// points nowhere is left out.
 pub const Disk = struct {
     io: std.Io,
 
     pub fn fs(self: *const Disk) Fs {
-        return .{ .ctx = self, .listDirsFn = listDirs };
+        return .{ .ctx = self, .listFn = list };
     }
 
-    fn listDirs(
+    fn list(
         ctx: *const anyopaque,
         arena: Allocator,
         path: []const u8,
-    ) anyerror![]const []const u8 {
+        kind: Kind,
+    ) anyerror![]const Entry {
         const self: *const Disk = @ptrCast(@alignCast(ctx));
         const cwd = std.Io.Dir.cwd();
         var dir = try cwd.openDir(self.io, path, .{ .iterate = true });
         defer dir.close(self.io);
-        var names: std.ArrayList([]const u8) = .empty;
+        var entries: std.ArrayList(Entry) = .empty;
         var it = dir.iterate();
         while (try it.next(self.io)) |entry| {
             const is_dir = switch (entry.kind) {
                 .directory => true,
                 // A symlink (or a filesystem that doesn't report kinds)
-                // counts when what it points at is a directory.
+                // is what it points at.
                 .sym_link, .unknown => blk: {
-                    const st = dir.statFile(self.io, entry.name, .{}) catch break :blk false;
+                    const st = dir.statFile(self.io, entry.name, .{}) catch continue;
                     break :blk st.kind == .directory;
                 },
                 else => false,
             };
-            if (is_dir) try names.append(arena, try arena.dupe(u8, entry.name));
+            if (!is_dir and kind == .dirs) continue;
+            const name = try arena.dupe(u8, entry.name);
+            try entries.append(arena, .{ .name = name, .dir = is_dir });
         }
-        return names.items;
+        return entries.items;
     }
 };
 
@@ -79,6 +102,8 @@ pub const Options = struct {
     cwd: ?[]const u8 = null,
     /// The most candidates listed, after sorting.
     limit: usize = 50,
+    /// Directories only, or files too.
+    kind: Kind = .dirs,
 };
 
 pub const DirSource = struct {
@@ -101,7 +126,7 @@ pub const DirSource = struct {
 
     /// The candidates for the path in `text` before `cursor`. They replace
     /// the typed tail and, after the cursor, the rest of that name up to and
-    /// including its `/`.
+    /// including its `/`. Directories end with `/`, files don't.
     pub fn candidates(
         self: *const DirSource,
         arena: Allocator,
@@ -126,29 +151,32 @@ pub const DirSource = struct {
         }
 
         const parent = (try self.expand(arena, typed[0..tail_start])) orelse return out;
-        const names = self.fs.listDirs(arena, parent) catch |err| switch (err) {
+        const entries = self.fs.list(arena, parent, self.opts.kind) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             // Missing, unreadable, not a directory: nothing to offer.
             else => return out,
         };
 
-        var kept: std.ArrayList([]const u8) = .empty;
-        for (names) |name| {
+        var kept: std.ArrayList(Entry) = .empty;
+        for (entries) |entry| {
+            const name = entry.name;
+            if (!entry.dir and self.opts.kind == .dirs) continue;
             if (!std.mem.startsWith(u8, name, tail)) continue;
             if (name.len > 0 and name[0] == '.' and !(tail.len > 0 and tail[0] == '.')) continue;
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+            // A file typed whole has nothing left to complete.
+            if (!entry.dir and name.len == tail.len) continue;
             if (!typeable(name)) continue;
-            try kept.append(arena, name);
+            try kept.append(arena, entry);
         }
-        std.mem.sortUnstable([]const u8, kept.items, {}, lessThan);
+        std.mem.sortUnstable(Entry, kept.items, {}, lessThan);
 
         const n = @min(kept.items.len, self.opts.limit);
         const items = try arena.alloc([]const u8, n);
-        for (kept.items[0..n], items) |name, *item| item.* = try std.mem.concat(
-            arena,
-            u8,
-            &.{ name, "/" },
-        );
+        for (kept.items[0..n], items) |entry, *item| item.* = if (entry.dir)
+            try std.mem.concat(arena, u8, &.{ entry.name, "/" })
+        else
+            entry.name;
         out.items = items;
         return out;
     }
@@ -179,16 +207,24 @@ fn typeable(name: []const u8) bool {
     return true;
 }
 
-fn lessThan(_: void, a: []const u8, b: []const u8) bool {
-    return std.mem.lessThan(u8, a, b);
+fn lessThan(_: void, a: Entry, b: Entry) bool {
+    return std.mem.lessThan(u8, a.name, b.name);
 }
 
 const tree: testing.FakeTree = .{ .dirs = &.{
-    .{ .path = "/home/u", .children = &.{ "src", "notes", ".config", "Music", ".cache" } },
+    .{
+        .path = "/home/u",
+        .children = &.{ "src", "notes", ".config", "Music", ".cache" },
+        .files = &.{ "notes.md", ".bashrc", "Makefile" },
+    },
     .{ .path = "/home/u/src", .children = &.{ "venom-term", "venomx", "venom", "zig" } },
     .{ .path = "/home/u/locked", .readable = false },
     .{ .path = "/", .children = &.{ "home", "etc", "tmp" } },
-    .{ .path = "/work", .children = &.{ "a", "b", "bad\x01name", "bad\xffname" } },
+    .{
+        .path = "/work",
+        .children = &.{ "a", "b", "bad\x01name", "bad\xffname" },
+        .files = &.{ "c.txt", "bad\x02file" },
+    },
     .{ .path = "/work/a", .children = &.{"deep"} },
 } };
 
@@ -197,7 +233,12 @@ test "candidates: expansion, filtering, hidden entries and unreadable parents" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // The text with `|` at the cursor, and the candidates, joined by spaces.
-    const Case = struct { text: []const u8, want: []const u8, home: []const u8 = "/home/u" };
+    const Case = struct {
+        text: []const u8,
+        want: []const u8,
+        home: []const u8 = "/home/u",
+        kind: Kind = .dirs,
+    };
     const cases = [_]Case{
         .{ .text = "~/|", .want = "Music/ notes/ src/" },
         .{ .text = "~/s|", .want = "src/" },
@@ -223,12 +264,27 @@ test "candidates: expansion, filtering, hidden entries and unreadable parents" {
         .{ .text = "|", .want = "a/ b/" },
         // Only the text before the cursor filters.
         .{ .text = "~/s|xyz", .want = "src/" },
+        // Files too: no trailing `/`, sorted with the directories, the same
+        // hidden and typeable rules; a file typed whole is not offered.
+        .{ .text = "~/|", .want = "Makefile Music/ notes/ notes.md src/", .kind = .all },
+        .{ .text = "~/no|", .want = "notes/ notes.md", .kind = .all },
+        .{ .text = "~/notes|", .want = "notes/ notes.md", .kind = .all },
+        .{ .text = "~/notes.md|", .want = "", .kind = .all },
+        .{ .text = "~/.|", .want = ".bashrc .cache/ .config/", .kind = .all },
+        .{ .text = "/work/|", .want = "a/ b/ c.txt", .kind = .all },
+        .{ .text = "~/locked/|", .want = "", .kind = .all },
     };
     for (cases) |case| {
-        errdefer std.debug.print("case \"{s}\" home \"{s}\"\n", .{ case.text, case.home });
+        errdefer std.debug.print(
+            "case \"{s}\" home \"{s}\" kind {t}\n",
+            .{ case.text, case.home, case.kind },
+        );
         const at = std.mem.indexOfScalar(u8, case.text, '|').?;
         const text = try std.mem.concat(arena, u8, &.{ case.text[0..at], case.text[at + 1 ..] });
-        const src: DirSource = .{ .fs = tree.fs(), .opts = .{ .home = case.home, .cwd = "/work" } };
+        const src: DirSource = .{
+            .fs = tree.fs(),
+            .opts = .{ .home = case.home, .cwd = "/work", .kind = case.kind },
+        };
         const got = try src.candidates(arena, text, at);
         const joined = try std.mem.join(arena, " ", got.items);
         try std.testing.expectEqualStrings(case.want, joined);
@@ -299,7 +355,7 @@ test "in the dropdown: ~/ lists the home, Tab accepts and lists the children" {
     }
 }
 
-test "Disk lists directories and symlinks to them, not files" {
+test "Disk lists directories and symlinks to them, and files only with .all" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -308,6 +364,7 @@ test "Disk lists directories and symlinks to them, not files" {
     try tmp.dir.writeFile(io, .{ .sub_path = "file", .data = "x" });
     try tmp.dir.symLink(io, "two", "link", .{ .is_directory = true });
     try tmp.dir.symLink(io, "file", "filelink", .{});
+    try tmp.dir.symLink(io, "nowhere", "broken", .{});
 
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -324,4 +381,11 @@ test "Disk lists directories and symlinks to them, not files" {
     try std.testing.expectEqual(@as(usize, 0), missing.items.len);
     const file = try src.candidates(arena, "~/file/", 7);
     try std.testing.expectEqual(@as(usize, 0), file.items.len);
+
+    const all: DirSource = .{ .fs = disk.fs(), .opts = .{ .home = root, .kind = .all } };
+    const every = try all.candidates(arena, "~/", 2);
+    try std.testing.expectEqualStrings(
+        "file filelink link/ one/ two/",
+        try std.mem.join(arena, " ", every.items),
+    );
 }
