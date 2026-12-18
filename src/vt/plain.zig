@@ -6,6 +6,7 @@ const std = @import("std");
 const c = @import("ghostty_c");
 const core = @import("core.zig");
 const hooks = @import("hooks.zig");
+const scrollback = @import("scrollback.zig");
 const Vt = @import("root.zig").Vt;
 const Impl = core.Impl;
 const Error = core.Error;
@@ -168,6 +169,9 @@ pub fn fromPlainReport(
     });
     errdefer vt.deinit();
     const p = Impl.of(vt.impl);
+    // Pages of dense text hold fewer rows than the byte limit counts on:
+    // keep every row until all are written and counted.
+    try scrollback.lift(p.terminal);
     var scratch: std.ArrayList(u8) = .empty;
     defer scratch.deinit(allocator);
     var probes: HydrateProbes = .{ .allocator = allocator, .cols = text.cols };
@@ -187,6 +191,7 @@ pub fn fromPlainReport(
     c.ghostty_terminal_vt_write(p.terminal, "\x1b[?7h\x1b[H", 8);
     if (p.get(usize, c.GHOSTTY_TERMINAL_DATA_TOTAL_ROWS) != text.history.len + text.rows)
         return error.InvalidValue;
+    try scrollback.apply(p.terminal);
     p.epoch = 1;
     p.oldest = 0;
     p.reset_seen = false;
