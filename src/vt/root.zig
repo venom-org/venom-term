@@ -3,12 +3,14 @@
 //! `Vt` is the whole public API. Its larger parts live in their own files
 //! and `Vt` re-exports them: streamed snapshots (`streamed.zig`), the `vt`
 //! replay (`replay.zig`), plain text (`plain.zig`) and input encoding
-//! (`input_encode.zig`). The state behind a Vt is `core.zig`.
+//! (`input_encode.zig`). `feed` writes through `feed.zig`. The state behind
+//! a Vt is `core.zig`.
 const std = @import("std");
 const c = @import("ghostty_c");
 const types = @import("types");
 const build_options = @import("build_options");
 const core = @import("core.zig");
+const feed_loop = @import("feed.zig");
 const format = @import("snapshot_format.zig");
 const hooks = @import("hooks.zig");
 const input_encode = @import("input_encode.zig");
@@ -437,126 +439,9 @@ pub const Vt = struct {
     }
     /// Synchronous. Callback strings are borrowed only during the callback.
     /// No callback may reenter this Vt. All access to a Vt must be serialized.
+    /// Any slice size works; larger slices are cheaper per byte.
     pub fn feed(self: Vt, bytes: []const u8) Error!void {
-        const p = self.state();
-        // Ghostty separates embedder defaults from program OSC overrides.
-        // Install host defaults only during feed, then restore the render
-        // defaults before any caller can read cells or encode a snapshot.
-        const host_colors = !std.meta.eql(p.query_colors, Vt.QueryColors{});
-        const original = if (host_colors) p.queryDefaults() else undefined;
-        defer if (host_colors) p.restoreDefaults(original);
-        if (host_colors) try p.applyQueryDefaults(original);
-        // Printable ASCII and complete SGR sequences at ground cannot erase
-        // history or switch screens. Bound each run to one row's width of
-        // printable bytes (SGR moves no cursor): even a huge write cannot
-        // scroll the tracked active-row anchor away before we observe it.
-        // Controls, UTF-8 and other or unfinished escape sequences retain
-        // bytewise observation.
-        const cols = self.size().cols;
-        var at: usize = 0;
-        var line_start = false;
-        var margin_mode: ?bool = null;
-        while (at < bytes.len) {
-            var end = at + 1;
-            const byte = bytes[at];
-            const text = p.since_ground == 0 and (isPrintable(byte) or sgrLen(bytes[at..]) != 0);
-            var printed: usize = 0;
-            if (text) {
-                end = at;
-                while (end < bytes.len) {
-                    if (isPrintable(bytes[end])) {
-                        if (printed == cols) break;
-                        printed += 1;
-                        end += 1;
-                    } else {
-                        const n = sgrLen(bytes[end..]);
-                        if (n == 0) break;
-                        end += n;
-                    }
-                }
-            }
-            var whole_line = false;
-            if (text and end + 1 < bytes.len and bytes[end] == '\r' and bytes[end + 1] == '\n') {
-                if (margin_mode == null) {
-                    var mode: c.GhosttyTerminalModeConfig = .{
-                        .mode = c.GHOSTTY_MODE_ENABLE_LEFT_AND_RIGHT_MARGIN,
-                        .value = false,
-                    };
-                    try check(c.ghostty_terminal_get(
-                        p.terminal,
-                        c.GHOSTTY_TERMINAL_DATA_MODE,
-                        &mode,
-                    ));
-                    margin_mode = mode.value;
-                }
-                // A line that cannot wrap, followed by CRLF, advances at
-                // most one row. CR clears a pending wrap at the last column.
-                // Horizontal margins use the conservative path instead.
-                if (!margin_mode.? and (line_start or
-                    (@as(usize, p.get(u16, c.GHOSTTY_TERMINAL_DATA_CURSOR_X)) + printed <= cols and
-                        !p.get(bool, c.GHOSTTY_TERMINAL_DATA_CURSOR_PENDING_WRAP))))
-                {
-                    end += 2;
-                    whole_line = true;
-                }
-            }
-            // CRLF at ground advances at most one row, just like a bounded
-            // printable run. Neither case can erase history or change screens.
-            const line_break = p.since_ground == 0 and byte == '\r' and end < bytes.len and
-                bytes[end] == '\n';
-            if (line_break) end += 1;
-            line_start = whole_line;
-            const safe = text or line_break or
-                (p.since_ground == 0 and (byte == '\r' or byte == '\n'));
-            const chunk = bytes[at..end];
-            at = end;
-            const before = if (!safe) p.get(usize, c.GHOSTTY_TERMINAL_DATA_TOTAL_ROWS) else undefined;
-            const active_screen = if (!safe)
-                p.get(c.GhosttyTerminalScreen, c.GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN)
-            else
-                undefined;
-            c.ghostty_terminal_vt_write(p.terminal, chunk.ptr, chunk.len);
-            // Count raw bytes since the parser was last at ground, so a `vt`
-            // replay can be labelled at a ground offset. Printable ASCII
-            // from ground stays at ground without asking.
-            if (safe) {} else if (p.get(bool, c.GHOSTTY_TERMINAL_DATA_VT_GROUND)) {
-                p.since_ground = 0;
-            } else p.since_ground += 1;
-            var invalidated = false;
-            if (!safe) {
-                margin_mode = null;
-                const after = p.get(usize, c.GHOSTTY_TERMINAL_DATA_TOTAL_ROWS);
-                invalidated = p.reset_seen or
-                    active_screen != p.get(c.GhosttyTerminalScreen, c.GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN) or
-                    (after < before and byte == 'J');
-            }
-            var coord: c.GhosttyPointCoordinate = undefined;
-            if (invalidated or
-                c.ghostty_tracked_grid_ref_point(p.anchor, c.GHOSTTY_POINT_TAG_SCREEN, &coord) != c.GHOSTTY_SUCCESS or
-                coord.y > p.anchor_abs - p.oldest)
-            {
-                p.newEpoch();
-            } else {
-                p.oldest = p.anchor_abs - coord.y;
-            }
-            try p.reanchor();
-        }
-    }
-    fn isPrintable(byte: u8) bool {
-        return byte >= 0x20 and byte < 0x7f;
-    }
-    /// Length of a complete SGR sequence (`ESC [` params `m`, params only
-    /// digits, `;` and `:`) at the start of `bytes`, or 0. A private prefix,
-    /// an intermediate or a split sequence is not SGR here.
-    fn sgrLen(bytes: []const u8) usize {
-        if (bytes.len < 3 or bytes[0] != 0x1b or bytes[1] != '[') return 0;
-        var i: usize = 2;
-        while (i < bytes.len) : (i += 1) switch (bytes[i]) {
-            '0'...'9', ';', ':' => {},
-            'm' => return i + 1,
-            else => return 0,
-        };
-        return 0;
+        return feed_loop.feed(self.state(), bytes);
     }
     pub fn resize(self: Vt, cols: u16, height: u16) Error!void {
         if (cols == 0 or height == 0) return error.InvalidValue;
@@ -833,6 +718,7 @@ fn color(value: c.GhosttyStyleColor) Color {
 
 test {
     _ = core;
+    _ = feed_loop;
     _ = hooks;
     _ = plain;
     _ = replay;
@@ -840,6 +726,7 @@ test {
     _ = streamed;
     _ = format;
     _ = @import("tests.zig");
+    _ = @import("feed_tests.zig");
     _ = @import("streamed_tests.zig");
     _ = @import("plain_tests.zig");
     _ = @import("input_encode_tests.zig");

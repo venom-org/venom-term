@@ -11,7 +11,8 @@ pub fn main(init: std.process.Init) !void {
     const data = try init.gpa.alloc(u8, count);
     defer init.gpa.free(data);
     // Pattern (arg 6): `crlf` (default) writes 79 'x' + CRLF lines; `yes`
-    // writes `yes FLOOD` output (6-byte LF-only lines; see docs/debug-feed-throughput.md).
+    // writes `yes FLOOD` output (6-byte LF-only lines; see docs/debug-feed-throughput.md);
+    // `ascii` and `sgr` below.
     const pattern = if (args.len > 6) args[6] else "crlf";
     if (std.mem.eql(u8, pattern, "yes")) {
         for (data, 0..) |*b, i| b.* = "FLOOD\n"[i % 6];
@@ -21,6 +22,29 @@ pub fn main(init: std.process.Init) !void {
             80 => '\n',
             else => 'x',
         };
+    } else if (std.mem.eql(u8, pattern, "ascii") or std.mem.eql(u8, pattern, "sgr")) {
+        // The venomx flood benchmark's data: `ascii` lines one column wider
+        // than the screen (every line wraps), `sgr` an SGR pair per word.
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(init.gpa);
+        const width = @max(20, cols -| 8);
+        var line: usize = 0;
+        while (out.items.len < count) : (line += 1) {
+            try out.print(init.gpa, "{d:0>8} ", .{line});
+            if (pattern[0] == 'a') {
+                const lorem = "lorem ipsum dolor sit amet ";
+                for (0..@min(width, lorem.len * 10)) |k| try out.append(init.gpa, lorem[k % lorem.len]);
+            } else for (0..width / 6) |k| {
+                if (k > 0) try out.append(init.gpa, ' ');
+                try out.print(init.gpa, "\x1b[38;5;{d}m\x1b[{d}mw{d:0>3}\x1b[0m", .{
+                    (line + k) % 216 + 16,
+                    1 + k % 2,
+                    k,
+                });
+            }
+            try out.appendSlice(init.gpa, "\r\n");
+        }
+        @memcpy(data, out.items[0..count]);
     } else return error.InvalidPattern;
     const metadata = if (args.len > 3) args[3] else "none";
     const start = std.Io.Timestamp.now(init.io, .awake);

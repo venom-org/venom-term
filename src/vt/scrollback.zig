@@ -165,7 +165,7 @@ fn measure(cols: u16) Error!?PageGeometry {
     }
 }
 
-fn usage(terminal: c.GhosttyTerminal) c.GhosttyTerminalMemoryUsage {
+pub fn usage(terminal: c.GhosttyTerminal) c.GhosttyTerminalMemoryUsage {
     var out = std.mem.zeroes(c.GhosttyTerminalMemoryUsage);
     out.size = @sizeOf(c.GhosttyTerminalMemoryUsage);
     check(c.ghostty_terminal_get(terminal, c.GHOSTTY_TERMINAL_DATA_MEMORY_USAGE, &out)) catch
