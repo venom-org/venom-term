@@ -14,6 +14,7 @@ const hooks = @import("hooks.zig");
 const input_encode = @import("input_encode.zig");
 const plain = @import("plain.zig");
 const replay = @import("replay.zig");
+const scrollback = @import("scrollback.zig");
 const streamed = @import("streamed.zig");
 const Impl = core.Impl;
 const check = core.check;
@@ -41,6 +42,10 @@ pub const Vt = struct {
     pub const Options = struct {
         cols: u16 = 80,
         rows: u16 = 24,
+        /// Rows of history to keep at most. History is trimmed a page at a
+        /// time (a few hundred rows, fewer with many styles), so it holds
+        /// between about two pages fewer and this many rows. A limit under
+        /// a page keeps up to a page.
         scrollback_lines: usize = 10_000,
         continuation_bytes: usize = 1024 * 1024,
         callbacks: Callbacks = .{},
@@ -225,12 +230,7 @@ pub const Vt = struct {
             c.GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
             &options.scrollback_lines,
         ));
-        const unlimited: usize = std.math.maxInt(usize);
-        try check(c.ghostty_terminal_set(
-            p.terminal,
-            c.GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
-            &unlimited,
-        ));
+        try scrollback.apply(p.terminal);
         try check(c.ghostty_terminal_set(
             p.terminal,
             c.GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES,
@@ -564,15 +564,25 @@ pub const Vt = struct {
         if (cols == 0 or height == 0) return error.InvalidValue;
         const old = self.size();
         if (old.cols == cols and old.rows == height) return;
+        const p = self.state();
+        // The byte limit fits the old size: lift it so a reflow or a taller
+        // active area cannot trim history the new limit keeps.
+        const unlimited: usize = std.math.maxInt(usize);
+        try check(c.ghostty_terminal_set(
+            p.terminal,
+            c.GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
+            &unlimited,
+        ));
         try check(c.ghostty_terminal_resize(
-            self.state().terminal,
+            p.terminal,
             cols,
             height,
-            self.state().cell.width,
-            self.state().cell.height,
+            p.cell.width,
+            p.cell.height,
         ));
-        self.state().newEpoch();
-        try self.state().reanchor();
+        p.newEpoch();
+        try scrollback.apply(p.terminal);
+        try p.reanchor();
     }
     pub fn snapshot(self: Vt, allocator: std.mem.Allocator) Error!Snapshot {
         const p = self.state();
@@ -831,6 +841,7 @@ test {
     _ = hooks;
     _ = plain;
     _ = replay;
+    _ = scrollback;
     _ = streamed;
     _ = format;
     _ = @import("tests.zig");
