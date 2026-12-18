@@ -18,7 +18,7 @@ pub const input = @import("widgets/input.zig");
 pub const TextInput = input.TextInput;
 pub const completion = @import("widgets/completion.zig");
 pub const CompletionDropdown = completion.Dropdown;
-pub const dir_source = @import("widgets/dir_source.zig");
+pub const dir_source = @import("widgets/path_source.zig");
 pub const DirSource = dir_source.DirSource;
 /// Test support: reading back what a widget drew.
 pub const testing = @import("widgets/testing.zig");

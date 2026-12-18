@@ -3,7 +3,7 @@
 //! here.
 const std = @import("std");
 const Surface = @import("../surface.zig").Surface;
-const dir_source = @import("dir_source.zig");
+const dir_source = @import("path_source.zig");
 const Fs = dir_source.Fs;
 
 /// The text of one surface row, wide tails skipped, trailing blanks
