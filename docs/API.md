@@ -48,13 +48,18 @@ until deinit. Flush the caller's writer as appropriate for the transport.
 
 Options select nonzero `cols`/`rows`, approximate `scrollback_lines`
 (default 10,000), nonzero `continuation_bytes` (default 1 MiB), callbacks,
-`replies` and `cell`. The line limit is approximate because Ghostty prunes
-whole pages: history holds at most `scrollback_lines` rows and drops a page
-at a time, so it can sit up to about two pages below the limit (a limit under
-one page keeps up to a page). Next to the line limit the Vt sets a byte limit
-of the whole pages that fit in it, measured for the current width and set
-again on `resize`, so Ghostty reuses the oldest page in place rather than
-erasing it and faulting in fresh memory for the next. Grapheme clustering (DEC mode 2027) is on in a new Vt and after a
+`replies` and `cell`. `scrollback_lines` is a floor: once output has filled
+it, history holds at least that many rows, and up to about a tenth plus two
+pages (a few hundred rows each) more, because Ghostty trims a whole page at a
+time. The Vt trims by bytes: it sets a byte limit of enough whole pages for
+the floor, counting on 90% of a plain page's rows per page (measured for the
+current width and set again on `resize` and `restore`), so Ghostty reuses
+the oldest page in place rather than erasing it and faulting in fresh memory
+for the next. Plain text and colourful output keep the floor; pages crowded
+with graphemes or hyperlinks hold fewer rows, and history then holds
+proportionally less. The line limit Ghostty sees is the configured one plus
+2^48, so it never trims, and carries the configured value in snapshots. Zero
+keeps Ghostty's own minimum of up to one page. Grapheme clustering (DEC mode 2027) is on in a new Vt and after a
 full reset (`grapheme_clustering_default`).
 
 - `feed(bytes)` feeds arbitrary PTY chunks, including partial UTF-8 and

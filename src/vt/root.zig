@@ -42,10 +42,13 @@ pub const Vt = struct {
     pub const Options = struct {
         cols: u16 = 80,
         rows: u16 = 24,
-        /// Rows of history to keep at most. History is trimmed a page at a
-        /// time (a few hundred rows, fewer with many styles), so it holds
-        /// between about two pages fewer and this many rows. A limit under
-        /// a page keeps up to a page.
+        /// Rows of history to keep at least, once output has filled them.
+        /// History is trimmed a page at a time (a few hundred rows), so it
+        /// holds this many and up to about a tenth and two pages more. The
+        /// floor holds while pages keep at least 90% of a plain page's
+        /// rows (plain text does; many styles cost a few percent); pages
+        /// crowded with graphemes or hyperlinks hold proportionally less.
+        /// Zero keeps up to one page.
         scrollback_lines: usize = 10_000,
         continuation_bytes: usize = 1024 * 1024,
         callbacks: Callbacks = .{},
@@ -225,12 +228,7 @@ pub const Vt = struct {
         errdefer allocator.destroy(p);
         try check(c.ghostty_terminal_new(&p.ca, &p.terminal, options.cols, options.rows));
         errdefer c.ghostty_terminal_free(p.terminal);
-        try check(c.ghostty_terminal_set(
-            p.terminal,
-            c.GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_LINES,
-            &options.scrollback_lines,
-        ));
-        try scrollback.apply(p.terminal);
+        try scrollback.configure(p.terminal, options.scrollback_lines);
         try check(c.ghostty_terminal_set(
             p.terminal,
             c.GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES,
@@ -567,12 +565,7 @@ pub const Vt = struct {
         const p = self.state();
         // The byte limit fits the old size: lift it so a reflow or a taller
         // active area cannot trim history the new limit keeps.
-        const unlimited: usize = std.math.maxInt(usize);
-        try check(c.ghostty_terminal_set(
-            p.terminal,
-            c.GHOSTTY_TERMINAL_OPT_SCROLLBACK_MAX_BYTES,
-            &unlimited,
-        ));
+        try scrollback.lift(p.terminal);
         try check(c.ghostty_terminal_resize(
             p.terminal,
             cols,
@@ -620,6 +613,8 @@ pub const Vt = struct {
             core.continuationLen(p.terminal);
         try core.disableKittyImages(p.terminal);
         try p.restoreModeDefaults();
+        // A snapshot from an older Vt may carry only the line limit.
+        try scrollback.apply(p.terminal);
         try hooks.install(p);
         try p.reanchor();
         return .{ .impl = p };
