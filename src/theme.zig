@@ -1048,6 +1048,12 @@ test "bg_pane: set on every built-in, falls back to bg_raised, read from a theme
     try std.testing.expectEqual(try parseHex("#202020"), back.lookup("bg_pane").?.rgb);
 }
 
+test "every built-in's bar ground differs from the gaps' ground" {
+    for (builtins) |t| {
+        try std.testing.expect(!std.mem.eql(u8, &t.roles.bg_bar.rgb, &t.roles.bg.rgb));
+    }
+}
+
 test "chrome signal: the theme's accent, or a signal swatch" {
     const plain_signal: Chrome = .{ .theme = &bone, .mode = .truecolor };
     try std.testing.expectEqual(bone.roles.accent, plain_signal.signalSwatch());
