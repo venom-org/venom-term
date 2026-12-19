@@ -762,9 +762,16 @@ const roles = chrome.widgets(); // widgets.Theme for box, list, scroll, input
 A theme's public names are the stable contract:
 
 - `kind`: `dark` or `light`;
-- roles: `bg`, `bg_raised`, `bg_bar`, `selection`, `border`, `border_strong`,
+- roles: `bg`, `bg_pane`, `bg_raised`, `bg_bar`, `selection`, `border`, `border_strong`,
   `fg`, `fg_dim`, `muted`, `faint`, `accent`, `on_accent`, `ok`, `warn`,
   `danger`, `info`, `cursor`;
+- `bg` is the ground outside every frame (gaps, margins, the moat around
+  overlays) and `bg_pane` the ground inside one (tiles, drawers, floats,
+  popups, toasts). Every built-in sets `bg_pane`; a `Theme` built without it
+  (`roles.bg_pane` is null) resolves it to `bg_raised`, through `named`,
+  `lookup`, `roles.pane()` and `chrome.paneBackground()`. A theme file sets
+  it like any role, and starts from its base's `bg_pane`, whatever it does to
+  `bg_raised`;
 - hues: `red`, `orange`, `yellow`, `green`, `cyan`, `blue`, `purple`;
 - `ansi`: 16 colours.
 

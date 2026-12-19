@@ -33,9 +33,10 @@ pub const all = [_]*const Theme{
 // MIT License, Copyright (c) 2021 Catppuccin
 // Palette: github.com/catppuccin/palette (palette.json). ANSI:
 // github.com/catppuccin/kitty (themes/<flavour>.conf).
-// Roles follow its style guide: base ground, mantle and crust for raised
-// panes and bars, surfaces for selection and borders, overlays for subtle
-// text, base on accents, rosewater cursor. Accent: mauve.
+// Roles follow its style guide: base inside frames, crust in the gaps and
+// margins outside them, mantle for raised panes and bars, surfaces for
+// selection and borders, overlays for subtle text, base on accents,
+// rosewater cursor. Accent: mauve.
 
 fn catppuccin(
     comptime name: []const u8,
@@ -44,9 +45,10 @@ fn catppuccin(
     comptime ansi: [16][]const u8,
 ) Theme {
     return theme.ported(name, kind, .{
-        .bg = c.base,
+        .bg = c.crust,
+        .bg_pane = c.base,
         .bg_raised = c.mantle,
-        .bg_bar = c.crust,
+        .bg_bar = c.mantle,
         .selection = c.surface1,
         .border = c.surface1,
         .border_strong = c.overlay0,
@@ -161,8 +163,9 @@ pub const catppuccin_latte = catppuccin("catppuccin-latte", .light, .{
 // Author: Folke Lemaitre. Apache License 2.0 (the repository's LICENSE,
 // which carries no copyright line); its terminal ports are marked MIT.
 // Palette: extras/lua/tokyonight_<style>.lua. ANSI: extras/kitty.
-// Roles follow its Neovim highlights: bg_dark for floats, sidebars and the
-// status line, bg_visual selection, bg_highlight for the inactive border,
+// Roles follow its Neovim highlights: bg inside frames, bg_dark outside them
+// and for floats and sidebars, bg_highlight for the status bar (bg_dark would
+// be the gaps' own colour) and the inactive border, bg_visual selection,
 // comment and fg_gutter for subtle text, fg cursor, bg_dark on accents (its
 // kitty active tab). Accent: blue. Purple: magenta, the ANSI magenta.
 
@@ -173,9 +176,10 @@ fn tokyonight(
     comptime ansi: [16][]const u8,
 ) Theme {
     return theme.ported(name, kind, .{
-        .bg = c.bg,
+        .bg = c.bg_dark,
+        .bg_pane = c.bg,
         .bg_raised = c.bg_dark,
-        .bg_bar = c.bg_dark,
+        .bg_bar = c.bg_highlight,
         .selection = c.bg_visual,
         .border = c.bg_highlight,
         .border_strong = c.dark3,
@@ -291,7 +295,8 @@ pub const tokyonight_day = tokyonight("tokyonight-day", .light, .{
 // Palette and ANSI: colors/gruvbox.vim, medium contrast, with its Neovim
 // terminal colours. Colour names are the relative ones it gives each
 // background (bg0..bg4, fg1..fg4, gray, bright or faded hues).
-// Roles follow its highlights: bg1 cursor line, bg2 status line, bg3
+// Roles follow its highlights: bg0 inside frames, bg0_h (its hard contrast
+// ground) in the gaps, bg1 cursor line, bg2 status line, bg3
 // selection and window separator, bg4 line numbers, gray comments, fg1
 // text and cursor. Accent: orange.
 
@@ -302,7 +307,8 @@ fn gruvbox(
     comptime ansi: [16][]const u8,
 ) Theme {
     return theme.ported(name, kind, .{
-        .bg = c.bg0,
+        .bg = c.bg0_h,
+        .bg_pane = c.bg0,
         .bg_raised = c.bg1,
         .bg_bar = c.bg2,
         .selection = c.bg3,
@@ -326,6 +332,7 @@ fn gruvbox(
 }
 
 pub const gruvbox_dark = gruvbox("gruvbox-dark", .dark, .{
+    .bg0_h = "#1d2021",
     .bg0 = "#282828",
     .bg1 = "#3c3836",
     .bg2 = "#504945",
@@ -347,6 +354,7 @@ pub const gruvbox_dark = gruvbox("gruvbox-dark", .dark, .{
 });
 
 pub const gruvbox_light = gruvbox("gruvbox-light", .light, .{
+    .bg0_h = "#f9f5d7",
     .bg0 = "#fbf1c7",
     .bg1 = "#ebdbb2",
     .bg2 = "#d5c4a1",
@@ -377,7 +385,8 @@ pub const gruvbox_light = gruvbox("gruvbox-light", .light, .{
 // floating panels and status bars, highlight med for selection, highlight
 // high for borders, subtle for secondary text, muted for comments and
 // dimmed labels, base on accents; the cursor is highlight high, as in its
-// terminal ports. Accent: iris. Hues by colour: rose is the orange, pine
+// terminal ports. Flat on purpose: bg and bg_pane are both base, its darkest
+// official ground. Accent: iris. Hues by colour: rose is the orange, pine
 // the green, foam both cyan and blue.
 
 fn rosePine(
@@ -388,6 +397,7 @@ fn rosePine(
 ) Theme {
     return theme.ported(name, kind, .{
         .bg = c.base,
+        .bg_pane = c.base,
         .bg_raised = c.surface,
         .bg_bar = c.surface,
         .selection = c.highlight_med,
