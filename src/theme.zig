@@ -141,9 +141,14 @@ pub const Kind = enum { dark, light };
 
 /// The public roles of a theme: what chrome and apps draw with.
 pub const Roles = struct {
-    /// The ground.
+    /// The ground of the screen outside every frame: the gaps between tiles,
+    /// the margins and the moats around overlays.
     bg: Swatch,
-    /// A raised ground: pane bodies, cards.
+    /// The ground inside a frame: tiles, drawers, floats, popups, toasts.
+    /// Every built-in sets it. A theme built without it takes `bg_raised`:
+    /// read it through `pane()` or `named("bg_pane")`.
+    bg_pane: ?Swatch = null,
+    /// A raised ground: cards.
     bg_raised: Swatch,
     /// Bars: the status bar, inactive tabs.
     bg_bar: Swatch,
@@ -175,7 +180,29 @@ pub const Roles = struct {
     info: Swatch,
     /// The cursor and the keyboard focus ring.
     cursor: Swatch,
+
+    /// The ground inside a frame: `bg_pane`, else `bg_raised`.
+    pub fn pane(self: Roles) Swatch {
+        return self.bg_pane orelse self.bg_raised;
+    }
 };
+
+/// The swatch behind the role or hue `n` of `group`: a `bg_pane` that is
+/// not set is `bg_raised`.
+fn swatchOf(group: anytype, comptime n: []const u8) Swatch {
+    const v = @field(group, n);
+    if (@TypeOf(v) == ?Swatch) return v orelse group.bg_raised;
+    return v;
+}
+
+/// The swatch behind `n` in `group` to write to; a `bg_pane` that is not
+/// set starts as `bg_raised`.
+fn swatchRef(group: anytype, comptime n: []const u8) *Swatch {
+    const f = &@field(group, n);
+    if (@TypeOf(f.*) != ?Swatch) return f;
+    if (f.* == null) f.* = group.bg_raised;
+    return &f.*.?;
+}
 
 /// The public hues of a theme, for tags that name a colour.
 pub const Hues = struct {
@@ -204,7 +231,7 @@ pub const Theme = struct {
     /// or null for any other name.
     pub fn named(self: *const Theme, name: []const u8) ?Swatch {
         inline for (@typeInfo(Roles).@"struct".field_names) |n| {
-            if (std.mem.eql(u8, n, name)) return @field(self.roles, n);
+            if (std.mem.eql(u8, n, name)) return swatchOf(self.roles, n);
         }
         inline for (@typeInfo(Hues).@"struct".field_names) |n| {
             if (std.mem.eql(u8, n, name)) return @field(self.hues, n);
@@ -295,7 +322,7 @@ pub const Theme = struct {
             const swatches = &@field(self, group[0]);
             inline for (@typeInfo(group[1]).@"struct".field_names) |n| {
                 try jw.objectField(n);
-                try jw.write(hexText(@field(swatches, n).rgb));
+                try jw.write(hexText(swatchOf(swatches.*, n).rgb));
             }
             try jw.endObject();
         }
@@ -348,7 +375,7 @@ fn readSwatches(comptime T: type, out: *T, v: std.json.Value) Theme.JsonError!vo
     next: while (it.next()) |entry| {
         inline for (@typeInfo(T).@"struct".field_names) |n| {
             if (std.mem.eql(u8, n, entry.key_ptr.*)) {
-                @field(out, n).rgb = try hexValue(entry.value_ptr.*);
+                swatchRef(out, n).rgb = try hexValue(entry.value_ptr.*);
                 continue :next;
             }
         }
@@ -365,6 +392,7 @@ fn hexText(rgb: Rgb) [7]u8 {
 /// Trve: the dark default theme, pure-black ground.
 pub const trve: Theme = builtin("trve", .dark, .{
     .bg = sw("#000000", .default),
+    .bg_pane = sw("#0c0908", .default),
     .bg_raised = sw("#0c0908", .default),
     .bg_bar = sw("#211816", idx(0)),
     .selection = sw("#2a2a2a", idx(0)),
@@ -391,6 +419,7 @@ pub const trve: Theme = builtin("trve", .dark, .{
 /// Its ANSI fallbacks assume a light terminal with a conventional palette.
 pub const bone: Theme = builtin("bone", .light, .{
     .bg = sw("#f3f2f2", .default),
+    .bg_pane = sw("#ebe7e6", .default),
     .bg_raised = sw("#ebe7e6", .default),
     .bg_bar = sw("#e5d6d7", idx(7)),
     .selection = sw("#d6cbcb", idx(7)),
@@ -505,6 +534,12 @@ pub const Chrome = struct {
     /// The ground: `bg`. The terminal's own background without truecolor.
     pub fn background(self: Chrome) Color {
         return self.color(self.theme.roles.bg);
+    }
+
+    /// The ground inside a frame: `bg_pane`. The terminal's own background
+    /// without truecolor.
+    pub fn paneBackground(self: Chrome) Color {
+        return self.color(self.theme.roles.pane());
     }
 
     /// The primary text: `fg`. The terminal's own foreground without truecolor.
@@ -646,6 +681,7 @@ fn builtin(
         .kind = kind,
         .roles = .{
             .bg = roles.bg,
+            .bg_pane = roles.bg_pane,
             .bg_raised = roles.bg_raised,
             .bg_bar = roles.bg_bar,
             .selection = roles.selection,
@@ -710,7 +746,7 @@ pub fn ported(
         const alias = inline for (aliases) |a| {
             if (comptime std.mem.eql(u8, a, n)) break true;
         } else false;
-        if (!alias) @field(t.roles, n).rgb = hex(@field(roles, n));
+        if (!alias) swatchRef(&t.roles, n).rgb = hex(@field(roles, n));
     }
     inline for (hue_names) |n| @field(t.hues, n).rgb = hex(@field(hues, n));
     t.roles.accent = @field(t.hues, @tagName(accent));
@@ -829,14 +865,15 @@ test "built-in themes match brand/tokens.json" {
 
 /// The tokens.json colour behind each public name in the built-ins.
 const public_tokens = [_][2][]const u8{
-    .{ "bg", "void" },          .{ "bg_raised", "crypt" },  .{ "bg_bar", "grave" },
-    .{ "selection", "ash" },    .{ "border", "rule" },      .{ "border_strong", "rule-strong" },
-    .{ "fg", "bone" },          .{ "fg_dim", "bone-dim" },  .{ "muted", "muted" },
-    .{ "faint", "faint" },      .{ "accent", "blood" },     .{ "on_accent", "on-blood" },
-    .{ "ok", "status-ok" },     .{ "warn", "status-warn" }, .{ "danger", "status-danger" },
-    .{ "info", "status-info" }, .{ "cursor", "focus" },     .{ "red", "blood" },
-    .{ "orange", "ember" },     .{ "yellow", "gold" },      .{ "green", "lichen" },
-    .{ "cyan", "verdigris" },   .{ "blue", "frost" },       .{ "purple", "ansi-5" },
+    .{ "bg", "void" },                   .{ "bg_pane", "crypt" },    .{ "bg_raised", "crypt" },
+    .{ "bg_bar", "grave" },              .{ "selection", "ash" },    .{ "border", "rule" },
+    .{ "border_strong", "rule-strong" }, .{ "fg", "bone" },          .{ "fg_dim", "bone-dim" },
+    .{ "muted", "muted" },               .{ "faint", "faint" },      .{ "accent", "blood" },
+    .{ "on_accent", "on-blood" },        .{ "ok", "status-ok" },     .{ "warn", "status-warn" },
+    .{ "danger", "status-danger" },      .{ "info", "status-info" }, .{ "cursor", "focus" },
+    .{ "red", "blood" },                 .{ "orange", "ember" },     .{ "yellow", "gold" },
+    .{ "green", "lichen" },              .{ "cyan", "verdigris" },   .{ "blue", "frost" },
+    .{ "purple", "ansi-5" },
 };
 
 test "every public name resolves in both built-ins, pinned to tokens.json" {
@@ -965,6 +1002,50 @@ test "a theme round-trips through JSON" {
     try std.testing.expectError(error.BadTheme, Theme.fromJson(a, "{\"ansi\":[\"#000000\"]}", "x"));
     try std.testing.expectError(error.BadTheme, Theme.fromJson(a, "{\"kind\":\"dim\"}", "x"));
     try std.testing.expectError(error.BadTheme, Theme.fromJson(a, "[1]", "x"));
+}
+
+test "bg_pane: set on every built-in, falls back to bg_raised, read from a theme file" {
+    const a = std.testing.allocator;
+    for (builtins) |t| {
+        try std.testing.expect(t.roles.bg_pane != null);
+        try std.testing.expectEqual(t.roles.bg_pane.?, t.lookup("bg_pane").?);
+        try std.testing.expectEqual(t.roles.pane(), t.named("bg_pane").?);
+        // Without truecolor the swatch still has an ANSI fallback.
+        try std.testing.expect((Chrome{ .theme = t, .mode = .ansi16 }).paneBackground() != .rgb);
+    }
+    try std.testing.expectEqual(try parseHex("#0c0908"), trve.lookup("bg_pane").?.rgb);
+    try std.testing.expectEqual(try parseHex("#000000"), trve.lookup("bg").?.rgb);
+    try std.testing.expectEqual(bone.roles.bg_raised, bone.lookup("bg_pane").?);
+    try std.testing.expectEqual(try parseHex("#1e1e2e"), byName("catppuccin-mocha").?.lookup("bg_pane").?.rgb);
+    try std.testing.expectEqual(try parseHex("#11111b"), byName("catppuccin-mocha").?.lookup("bg").?.rgb);
+
+    // A theme built without the role resolves it to bg_raised.
+    var bare = trve;
+    bare.roles.bg_pane = null;
+    bare.roles.bg_raised = .{ .rgb = .{ 0x20, 0x20, 0x20 }, .ansi = .default };
+    try std.testing.expectEqual(bare.roles.bg_raised, bare.lookup("bg_pane").?);
+    try std.testing.expectEqual(bare.roles.bg_raised, bare.roles.pane());
+    const c: Chrome = .{ .theme = &bare, .mode = .truecolor };
+    try std.testing.expectEqual(Color{ .rgb = .{ 0x20, 0x20, 0x20 } }, c.paneBackground());
+
+    // A theme file sets it, and keeps the base's fallback.
+    const flat = try Theme.fromJson(a,
+        \\{ "inherits": "trve", "roles": { "bg_pane": "#000000" } }
+    , "flat");
+    try std.testing.expectEqual(try parseHex("#000000"), flat.lookup("bg_pane").?.rgb);
+    try std.testing.expectEqual(trve.roles.bg_pane.?.ansi, flat.lookup("bg_pane").?.ansi);
+    try std.testing.expectEqual(trve.roles.bg_raised, flat.roles.bg_raised);
+    // Changing bg_raised alone leaves the base's bg_pane.
+    const raised = try Theme.fromJson(a,
+        \\{ "inherits": "trve", "roles": { "bg_raised": "#202020" } }
+    , "raised");
+    try std.testing.expectEqual(trve.roles.bg_pane, raised.roles.bg_pane);
+    try std.testing.expectEqual(try parseHex("#202020"), raised.roles.bg_raised.rgb);
+    // A theme with no bg_pane is written with it resolved, and reads back.
+    const text = try std.json.Stringify.valueAlloc(a, bare, .{});
+    defer a.free(text);
+    const back = try Theme.fromJson(a, text, "bare");
+    try std.testing.expectEqual(try parseHex("#202020"), back.lookup("bg_pane").?.rgb);
 }
 
 test "chrome signal: the theme's accent, or a signal swatch" {

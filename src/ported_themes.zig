@@ -44,7 +44,8 @@ fn catppuccin(
     comptime ansi: [16][]const u8,
 ) Theme {
     return theme.ported(name, kind, .{
-        .bg = c.base,
+        .bg = c.crust,
+        .bg_pane = c.base,
         .bg_raised = c.mantle,
         .bg_bar = c.crust,
         .selection = c.surface1,
@@ -173,7 +174,8 @@ fn tokyonight(
     comptime ansi: [16][]const u8,
 ) Theme {
     return theme.ported(name, kind, .{
-        .bg = c.bg,
+        .bg = c.bg_dark,
+        .bg_pane = c.bg,
         .bg_raised = c.bg_dark,
         .bg_bar = c.bg_dark,
         .selection = c.bg_visual,
@@ -302,7 +304,8 @@ fn gruvbox(
     comptime ansi: [16][]const u8,
 ) Theme {
     return theme.ported(name, kind, .{
-        .bg = c.bg0,
+        .bg = c.bg0_h,
+        .bg_pane = c.bg0,
         .bg_raised = c.bg1,
         .bg_bar = c.bg2,
         .selection = c.bg3,
@@ -326,6 +329,7 @@ fn gruvbox(
 }
 
 pub const gruvbox_dark = gruvbox("gruvbox-dark", .dark, .{
+    .bg0_h = "#1d2021",
     .bg0 = "#282828",
     .bg1 = "#3c3836",
     .bg2 = "#504945",
@@ -347,6 +351,7 @@ pub const gruvbox_dark = gruvbox("gruvbox-dark", .dark, .{
 });
 
 pub const gruvbox_light = gruvbox("gruvbox-light", .light, .{
+    .bg0_h = "#f9f5d7",
     .bg0 = "#fbf1c7",
     .bg1 = "#ebdbb2",
     .bg2 = "#d5c4a1",
@@ -388,6 +393,7 @@ fn rosePine(
 ) Theme {
     return theme.ported(name, kind, .{
         .bg = c.base,
+        .bg_pane = c.base,
         .bg_raised = c.surface,
         .bg_bar = c.surface,
         .selection = c.highlight_med,
