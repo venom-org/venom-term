@@ -1030,9 +1030,9 @@ test "bg_pane: set on every built-in, falls back to bg_raised, read from a theme
 
     // A theme file sets it, and keeps the base's fallback.
     const flat = try Theme.fromJson(a,
-        \\{ "inherits": "trve", "roles": { "bg_pane": "#000000" } }
+        \\{ "inherits": "trve", "roles": { "bg_pane": "#101010" } }
     , "flat");
-    try std.testing.expectEqual(try parseHex("#000000"), flat.lookup("bg_pane").?.rgb);
+    try std.testing.expectEqual(try parseHex("#101010"), flat.lookup("bg_pane").?.rgb);
     try std.testing.expectEqual(trve.roles.bg_pane.?.ansi, flat.lookup("bg_pane").?.ansi);
     try std.testing.expectEqual(trve.roles.bg_raised, flat.roles.bg_raised);
     // Changing bg_raised alone leaves the base's bg_pane.
