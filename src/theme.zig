@@ -392,7 +392,7 @@ fn hexText(rgb: Rgb) [7]u8 {
 /// Trve: the dark default theme, pure-black ground.
 pub const trve: Theme = builtin("trve", .dark, .{
     .bg = sw("#000000", .default),
-    .bg_pane = sw("#0c0908", .default),
+    .bg_pane = sw("#000000", .default),
     .bg_raised = sw("#0c0908", .default),
     .bg_bar = sw("#211816", idx(0)),
     .selection = sw("#2a2a2a", idx(0)),
@@ -865,7 +865,7 @@ test "built-in themes match brand/tokens.json" {
 
 /// The tokens.json colour behind each public name in the built-ins.
 const public_tokens = [_][2][]const u8{
-    .{ "bg", "void" },                   .{ "bg_pane", "crypt" },    .{ "bg_raised", "crypt" },
+    .{ "bg", "void" },                   .{ "bg_pane", "pane" },     .{ "bg_raised", "crypt" },
     .{ "bg_bar", "grave" },              .{ "selection", "ash" },    .{ "border", "rule" },
     .{ "border_strong", "rule-strong" }, .{ "fg", "bone" },          .{ "fg_dim", "bone-dim" },
     .{ "muted", "muted" },               .{ "faint", "faint" },      .{ "accent", "blood" },
@@ -1013,7 +1013,7 @@ test "bg_pane: set on every built-in, falls back to bg_raised, read from a theme
         // Without truecolor the swatch still has an ANSI fallback.
         try std.testing.expect((Chrome{ .theme = t, .mode = .ansi16 }).paneBackground() != .rgb);
     }
-    try std.testing.expectEqual(try parseHex("#0c0908"), trve.lookup("bg_pane").?.rgb);
+    try std.testing.expectEqual(try parseHex("#000000"), trve.lookup("bg_pane").?.rgb);
     try std.testing.expectEqual(try parseHex("#000000"), trve.lookup("bg").?.rgb);
     try std.testing.expectEqual(bone.roles.bg_raised, bone.lookup("bg_pane").?);
     try std.testing.expectEqual(try parseHex("#1e1e2e"), byName("catppuccin-mocha").?.lookup("bg_pane").?.rgb);
