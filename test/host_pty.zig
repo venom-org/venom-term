@@ -491,8 +491,8 @@ const Run = struct {
         } else return error.Timeout;
         if (!std.c.W.IFEXITED(@bitCast(status)) or std.c.W.EXITSTATUS(@bitCast(status)) != code) {
             std.debug.print(
-                "program ended with status {d}, not exit code {d}\n",
-                .{ status, code },
+                "program ended with status {d}, not exit code {d}; it wrote last:\n{s}\n",
+                .{ status, code, self.output.items[self.output.items.len -| 2000..] },
             );
             return error.ProgramFailed;
         }

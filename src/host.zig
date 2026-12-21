@@ -761,13 +761,16 @@ const guest_grace_ms = 1000;
 /// file, then SIGKILL. System calls only, for the panic hook.
 fn endGuest(pid: posix.pid_t) void {
     const step_ms = 10;
+    // One entry that is skipped, because some kernels check the address of
+    // an empty list as well.
+    var nothing = [_]posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }};
     for ([_]posix.SIG{ .TERM, .KILL }) |sig| {
         _ = system.kill(pid, sig);
         // A stopped process gets SIGTERM only once it is continued.
         _ = system.kill(pid, .CONT);
         for (0..guest_grace_ms / step_ms) |_| {
             if (reap(pid) != null) return;
-            _ = posix.poll(&.{}, step_ms) catch {};
+            _ = posix.poll(&nothing, step_ms) catch {};
         }
     }
 }
