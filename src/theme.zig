@@ -12,7 +12,7 @@
 //!   The brand token names (`void`, `blood`, `ember`, ...) are not part of
 //!   it: a built-in keeps each token once, under its role or hue. The
 //!   `logo-*` tokens are not roles: they are brand guidance for the logo
-//!   files.
+//!   files. Nor is `nightshade`, one program's own signal colour.
 //! - `trve` (dark, the default) and `bone` (light) are the brand built-ins.
 //!   `builtins` adds palettes ported from other projects
 //!   (`ported_themes.zig`: Catppuccin, Tokyo Night, gruvbox, Rosé Pine).
@@ -762,11 +762,14 @@ pub fn ported(
 
 /// tokens.json colours that are deliberately not `Theme` roles: the
 /// `logo-*` colours belong to the logo files (the bright colours stay in
-/// the UI). The caller picks its signal (`Chrome.signal_swatch`).
+/// the UI), and `nightshade` is one program's own signal, which it passes
+/// itself (`Chrome.signal_swatch`).
 const brand_only_prefixes = [_][]const u8{"logo-"};
+const brand_only_names = [_][]const u8{ "nightshade", "on-nightshade" };
 
 fn isBrandOnly(name: []const u8) bool {
     for (brand_only_prefixes) |prefix| if (std.mem.startsWith(u8, name, prefix)) return true;
+    for (brand_only_names) |only| if (std.mem.eql(u8, name, only)) return true;
     return false;
 }
 
