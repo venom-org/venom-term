@@ -25,6 +25,11 @@
 //! whole frame. One Host may be active per process: it owns the process's
 //! handlers for those signals, SIGCONT and SIGWINCH while it lives.
 //!
+//! `run` hands the terminal to another full-screen program, an editor say,
+//! and `next` returns `ended` once the Host has it back. `copy` writes the
+//! clipboard. With `probe`, `keyboard` and `clipboard` say what the terminal
+//! answered. Call a Host from one thread only.
+//!
 //! A panic leaves the terminal raw unless the program installs the hook in
 //! its root file: `pub const panic = term.Host.panic;`.
 const std = @import("std");
@@ -50,7 +55,23 @@ pub const Host = struct {
     in_end: usize = 0,
     /// When a lone Esc at the end of the input was first seen, in ms.
     esc_since: ?i64 = null,
+    /// Whether the Kitty keyboard flags are active. Read it after `probed`;
+    /// it stays `unknown` without `Options.probe`.
+    keyboard: Keyboard = .unknown,
+    /// Whether the terminal takes a clipboard write. `init` recognizes some
+    /// that do not; an answer to `Options.probe` can say that one does.
+    clipboard: Clipboard = .unknown,
+    /// The questions of `probe` are open; `enter` asks them.
+    probing: bool,
+    /// Clipboard writes need tmux's wrapper to reach the terminal.
+    in_tmux: bool = false,
+    /// The program that has the terminal; see `run`.
+    guest: ?posix.pid_t = null,
+    /// What `next` still has to say after `ended`.
+    owed_quit: ?Quit = null,
+    owed_resize: bool = false,
     old_actions: [signals.len]posix.Sigaction = undefined,
+    old_guest_actions: [guest_signals.len]posix.Sigaction = undefined,
 
     pub const Options = struct {
         input: posix.fd_t = posix.STDIN_FILENO,
@@ -70,6 +91,38 @@ pub const Host = struct {
         /// reads before it counts as the Escape key. With Kitty flags the
         /// Escape key is a whole sequence, so only a split waits.
         escape_ms: u16 = 50,
+        /// Asks the terminal what it can do; `probed` says that `keyboard`
+        /// and `clipboard` hold the answers.
+        probe: bool = false,
+        /// The most bytes `copy` takes. Many terminals and multiplexers
+        /// silently drop a longer clipboard write than the default.
+        clipboard_max: usize = 100_000,
+    };
+    pub const Keyboard = enum {
+        /// Not asked, or not answered yet.
+        unknown,
+        /// Without the Kitty flags: Ctrl+Enter is Enter, Ctrl+H Backspace.
+        legacy,
+        /// All of `Options.kitty_flags` are active.
+        kitty,
+    };
+    pub const Clipboard = enum {
+        /// Most terminals that take a write do not say so. Neither does
+        /// tmux, which by default drops it.
+        unknown,
+        /// The terminal says it takes one; its settings may still refuse.
+        yes,
+        /// The terminal is known not to take one; `copy` fails.
+        no,
+    };
+    /// A program for `run`.
+    pub const Program = struct {
+        /// The words of the command, started without a shell. A name with
+        /// no slash is looked up in PATH.
+        argv: []const []const u8,
+        cwd: std.process.Child.Cwd = .inherit,
+        /// Null for the environment of this process.
+        env: ?*const std.process.Environ.Map = null,
     };
     pub const Size = struct { cols: u16, rows: u16 };
     pub const Quit = enum {
@@ -100,13 +153,20 @@ pub const Host = struct {
         /// One of the descriptors passed to `nextWith` has input (or has
         /// hung up). It stays ready until the program reads it.
         ready: posix.fd_t,
+        /// The program started with `run` has ended, and the Host has the
+        /// terminal again. `surface` has the terminal's size (`resize`
+        /// follows when it changed); the next `present` repaints it all.
+        ended: std.process.Child.Term,
+        /// The terminal has answered: see `keyboard` and `clipboard`.
+        probed,
     };
 
     /// The most descriptors `nextWith` waits on besides the terminal.
     pub const max_wake = 6;
 
     /// Takes over the terminal on `options.input` and `options.output`.
-    /// `env` is read on the first `present` and must outlive the Host.
+    /// `env` is read here and on the first `present`, and must outlive the
+    /// Host.
     pub fn init(
         gpa: std.mem.Allocator,
         io: std.Io,
@@ -141,6 +201,9 @@ pub const Host = struct {
             .out = out_file.writerStreaming(io, out_buf),
             .out_buf = out_buf,
             .in_buf = in_buf,
+            .probing = options.probe,
+            .clipboard = clipboardOf(env),
+            .in_tmux = inTmux(env),
         };
         // Handlers first, so a signal during setup still reaches `next`.
         host.installSignals();
@@ -149,7 +212,7 @@ pub const Host = struct {
             held = null;
             posix.tcsetattr(options.input, .FLUSH, saved) catch {};
         }
-        try host.enter();
+        try host.enter(.fresh);
         return host;
     }
 
@@ -158,12 +221,13 @@ pub const Host = struct {
 
     /// Puts the terminal of the active Host back as it was found, for a
     /// program's own panic or crash handler. Does nothing when no Host holds
-    /// the terminal.
+    /// the terminal. A program that `run` gave it to is ended first.
     pub fn restoreTerminal() void {
         const h = held orelse return;
         held = null;
+        if (h.lent and !h.reclaim()) return;
         var buf: [leave_max]u8 = undefined;
-        const bytes = leaveSequence(h.options, &buf);
+        const bytes = if (h.lent) guest_reset else leaveSequence(h.options, &buf);
         _ = system.write(h.output, bytes.ptr, bytes.len);
         posix.tcsetattr(h.input, .NOW, h.saved) catch {};
     }
@@ -173,11 +237,19 @@ pub const Host = struct {
         std.debug.defaultPanic(msg, first_trace_addr);
     }
 
-    /// Raw mode and the modes the options ask for.
-    fn enter(self: *Host) !void {
+    /// Raw mode and the modes the options ask for. After a guest, which may
+    /// have crashed, the modes it can have left on go off first.
+    fn enter(self: *Host, terminal: enum { fresh, after_guest }) !void {
         // NOW, not FLUSH: keys typed while the program starts (typeahead)
-        // stay queued and arrive as its first events.
-        try posix.tcsetattr(self.options.input, .NOW, rawMode(self.saved));
+        // stay queued and arrive as its first events. What a guest left
+        // unread is in the modes of the guest, and goes. When the shell has
+        // the terminal, this stops the job until it is in the foreground.
+        if (terminal == .after_guest) _ = held.?.reclaim();
+        try posix.tcsetattr(
+            self.options.input,
+            if (terminal == .fresh) .NOW else .FLUSH,
+            rawMode(self.saved),
+        );
         held = .{
             .input = self.options.input,
             .output = self.options.output,
@@ -185,11 +257,16 @@ pub const Host = struct {
             .options = self.options,
         };
         const w = &self.out.interface;
+        if (terminal == .after_guest) try w.writeAll(guest_reset);
         if (self.options.alt_screen) try w.writeAll("\x1b[?1049h");
+        if (terminal == .after_guest) try w.writeAll("\x1b[=0u");
         if (self.options.kitty_flags != 0) try w.print("\x1b[>{d}u", .{self.options.kitty_flags});
         if (self.options.mouse) try w.writeAll("\x1b[?1002h\x1b[?1006h");
         if (self.options.bracketed_paste) try w.writeAll("\x1b[?2004h");
         if (self.options.focus_events) try w.writeAll("\x1b[?1004h");
+        // Every terminal answers the second (DA1), so an answer to that one
+        // alone means no Kitty keyboard.
+        if (self.probing) try w.writeAll("\x1b[?u\x1b[c");
         try w.flush();
     }
 
@@ -222,33 +299,147 @@ pub const Host = struct {
     /// continue (an orphaned process group); then this only redraws.
     fn suspendJob(self: *Host) !Event {
         self.leave();
-        const default: posix.Sigaction = .{
-            .handler = .{ .handler = posix.SIG.DFL },
-            .mask = posix.sigemptyset(),
-            .flags = 0,
-        };
-        var ours: posix.Sigaction = undefined;
-        posix.sigaction(.TSTP, &default, &ours);
+        const ours = defaultStop();
         _ = system.kill(0, .TSTP);
         // Continued, and SIGCONT handled, by the time kill returns.
         posix.sigaction(.TSTP, &ours, null);
-        try self.enter();
+        try self.enter(.fresh);
         self.repaintAll();
         const pending = readSignals();
         if (pending.quit) |q| return .{ .quit = q };
         return (try self.resized()) orelse .continued;
     }
 
+    /// Hands the terminal, as `init` found it, to another program and
+    /// returns once that has started. Go on calling `next`: until the
+    /// program ends the Host reads no input and `present` writes nothing,
+    /// while `next` still waits, times out and returns `ready` and `quit`.
+    /// Then `next` takes the terminal back, whatever state the program left
+    /// it in, and returns `ended`. When the program cannot be started, the
+    /// Host has the terminal back and the error says why
+    /// (`error.FileNotFound`: there is no such program).
+    ///
+    /// The program runs in this process's job, so Ctrl+Z in it stops both,
+    /// and the shell continues both. Meanwhile SIGINT and SIGQUIT are the
+    /// program's alone, and SIGCHLD has the Host's handler. Input that was
+    /// read but not yet returned is dropped, because it was typed for the
+    /// program, and so is what the program left unread. A shell that the
+    /// program leaves behind on the terminal is ended too. When the terminal
+    /// closes meanwhile, a `quit` follows `ended`.
+    pub fn run(self: *Host, program: Program) !void {
+        if (self.guest != null) return error.TerminalLent;
+        self.in_start = 0;
+        self.in_end = 0;
+        self.esc_since = null;
+        self.leave();
+        held = .{
+            .input = self.options.input,
+            .output = self.options.output,
+            .saved = self.saved,
+            .options = self.options,
+            .lent = true,
+            .input_flags = fileFlags(self.options.input),
+            .output_flags = fileFlags(self.options.output),
+        };
+        self.installGuestSignals();
+        const child = std.process.spawn(self.io, .{
+            .argv = program.argv,
+            .cwd = program.cwd,
+            .environ_map = program.env,
+            .stdin = guestStdio(self.options.input, posix.STDIN_FILENO),
+            .stdout = guestStdio(self.options.output, posix.STDOUT_FILENO),
+        }) catch |err| {
+            self.restoreGuestSignals();
+            try self.takeBack();
+            return err;
+        };
+        self.guest = child.id.?;
+        held.?.guest = child.id.?;
+    }
+
+    /// What `next` has to say while a guest has the terminal.
+    fn guestEvent(self: *Host, pid: posix.pid_t) !?Event {
+        const pending = readSignals();
+        // Ctrl+Z in the guest reaches the whole job. The guest has put the
+        // terminal back, so this process only has to stop as well.
+        if (pending.stop) {
+            const ours = defaultStop();
+            posix.raise(.TSTP) catch {};
+            posix.sigaction(.TSTP, &ours, null);
+        }
+        // `fg` gives the job the terminal before it continues it; after `bg`
+        // the shell keeps it.
+        if (pending.stop or pending.cont) {
+            held.?.background = tcgetpgrp(self.options.input) != getpgrp();
+        }
+        const term = reap(pid) orelse {
+            return if (pending.quit) |q| .{ .quit = q } else null;
+        };
+        self.guest = null;
+        held.?.guest = null;
+        self.restoreGuestSignals();
+        if (pending.quit) |q| self.owed_quit = q;
+        try self.takeBack();
+        return .{ .ended = term };
+    }
+
+    /// The Host's modes again after a guest. A terminal that has closed
+    /// meanwhile is a `quit` to come, not an error.
+    fn takeBack(self: *Host) !void {
+        self.enter(.after_guest) catch |err| switch (err) {
+            error.ProcessOrphaned, error.NotATerminal, error.WriteFailed => {
+                self.owed_quit = self.owed_quit orelse .closed;
+                return;
+            },
+            else => return err,
+        };
+        self.repaintAll();
+        if (try self.resized() != null) self.owed_resize = true;
+    }
+
+    /// Puts `data` on the clipboard of the host terminal (OSC 52), also over
+    /// SSH. Any bytes are safe. Fails, with nothing written, on more than
+    /// `Options.clipboard_max` bytes, in a terminal known not to take it
+    /// (`clipboard`) and while a program has the terminal. A terminal does
+    /// not confirm a write, so success means only that it was sent.
+    pub fn copy(self: *Host, data: []const u8) !void {
+        if (self.guest != null) return error.TerminalLent;
+        if (self.clipboard == .no) return error.ClipboardUnsupported;
+        if (data.len > self.options.clipboard_max) return error.ClipboardTooLarge;
+        const w = &self.out.interface;
+        errdefer {
+            // Ends a sequence that was cut off, or the terminal would take
+            // what is written next for a part of it.
+            _ = w.consumeAll();
+            _ = system.write(self.options.output, "\x1b\\", 2);
+        }
+        try writeClipboard(w, data, self.in_tmux);
+        try w.flush();
+    }
+
     /// Puts the terminal back as `init` found it and releases everything.
+    /// A program that still has the terminal gets SIGTERM, and SIGKILL when
+    /// it has not ended a second later.
     pub fn deinit(self: *Host) void {
         const w = &self.out.interface;
-        // The surface resets what it drew with (cursor, style) while the
-        // alternate screen still shows.
-        self.surface.deinit(w);
-        var buf: [leave_max]u8 = undefined;
-        w.writeAll(leaveSequence(self.options, &buf)) catch {};
+        const lent: ?Held = if (held) |h| (if (h.lent) h else null) else null;
+        // Not when the shell has the terminal: it is in the shell's modes.
+        const ours = if (lent) |h| h.reclaim() else true;
+        if (self.guest != null) self.restoreGuestSignals();
+        if (lent != null) {
+            // The screen shows what the guest left, not the surface.
+            var discard: std.Io.Writer.Discarding = .init(&.{});
+            self.surface.deinit(&discard.writer);
+            if (ours) w.writeAll(guest_reset) catch {};
+        } else {
+            // The surface resets what it drew with (cursor, style) while the
+            // alternate screen still shows.
+            self.surface.deinit(w);
+            var buf: [leave_max]u8 = undefined;
+            w.writeAll(leaveSequence(self.options, &buf)) catch {};
+        }
         w.flush() catch {};
-        posix.tcsetattr(self.options.input, .FLUSH, self.saved) catch {};
+        if (ours) posix.tcsetattr(self.options.input, .FLUSH, self.saved) catch {};
         held = null;
         self.restoreSignals();
         closeSignalPipe();
@@ -257,8 +448,11 @@ pub const Host = struct {
         self.* = undefined;
     }
 
-    /// Writes what changed on `surface` since the last present.
+    /// Writes what changed on `surface` since the last present; nothing
+    /// while a program has the terminal, or when that closed meanwhile and
+    /// `next` is about to say so.
     pub fn present(self: *Host) !void {
+        if (self.guest != null or self.owed_quit != null) return;
         try self.surface.present(self.io, self.env, &self.out.interface);
         try self.out.interface.flush();
     }
@@ -276,10 +470,25 @@ pub const Host = struct {
     pub fn nextWith(self: *Host, timeout_ms: ?u31, wake: []const posix.fd_t) !?Event {
         std.debug.assert(wake.len <= max_wake);
         while (true) {
-            if (try self.takeSignals()) |event| return event;
-            if (self.parse()) |event| {
-                if (self.options.suspend_key and isSuspendKey(event)) return try self.suspendJob();
-                return event;
+            if (self.owed_quit) |q| {
+                self.owed_quit = null;
+                return .{ .quit = q };
+            }
+            if (self.guest) |pid| {
+                if (try self.guestEvent(pid)) |event| return event;
+            } else {
+                if (self.owed_resize) {
+                    self.owed_resize = false;
+                    return .{ .resize = .{
+                        .cols = self.surface.width,
+                        .rows = self.surface.height,
+                    } };
+                }
+                if (try self.takeSignals()) |event| return event;
+                if (self.parse()) |event| {
+                    if (!self.options.suspend_key or !isSuspendKey(event)) return event;
+                    return try self.suspendJob();
+                }
             }
             var wait: i32 = if (timeout_ms) |t| t else -1;
             // A waiting lone Esc wakes the loop when its wait is over.
@@ -297,7 +506,12 @@ pub const Host = struct {
             }
             var fds: [2 + max_wake]posix.pollfd = undefined;
             fds[0] = .{ .fd = signal_pipe[0], .events = posix.POLL.IN, .revents = 0 };
-            fds[1] = .{ .fd = self.options.input, .events = posix.POLL.IN, .revents = 0 };
+            // A guest's input is not looked at: poll skips a negative fd.
+            fds[1] = .{
+                .fd = if (self.guest == null) self.options.input else -1,
+                .events = posix.POLL.IN,
+                .revents = 0,
+            };
             for (wake, fds[2..][0..wake.len]) |fd, *p| {
                 p.* = .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 };
             }
@@ -350,7 +564,9 @@ pub const Host = struct {
                 continue;
             };
             if (r.consumed == 0) return null;
+            const sequence = self.in_buf[self.in_start..][0..r.consumed];
             self.in_start += r.consumed;
+            if (self.probing and r.event == null and self.takeAnswer(sequence)) return .probed;
             const event = r.event orelse continue;
             return switch (event) {
                 .key => |k| .{ .key = k },
@@ -364,6 +580,30 @@ pub const Host = struct {
             };
         }
         return null;
+    }
+
+    /// Notes an answer to the questions of `enter`; true on the last one.
+    fn takeAnswer(self: *Host, sequence: []const u8) bool {
+        if (!std.mem.startsWith(u8, sequence, "\x1b[?")) return false;
+        const body = sequence[3 .. sequence.len - 1];
+        switch (sequence[sequence.len - 1]) {
+            'u' => {
+                const active = std.fmt.parseInt(u16, body, 10) catch return false;
+                const asked: u16 = self.options.kitty_flags;
+                self.keyboard = if (asked != 0 and active & asked == asked) .kitty else .legacy;
+                return false;
+            },
+            'c' => {
+                if (self.keyboard == .unknown) self.keyboard = .legacy;
+                var attributes = std.mem.splitScalar(u8, body, ';');
+                while (attributes.next()) |attribute| {
+                    if (std.mem.eql(u8, attribute, "52")) self.clipboard = .yes;
+                }
+                self.probing = false;
+                return true;
+            },
+            else => return false,
+        }
     }
 
     fn now(self: *Host) i64 {
@@ -430,17 +670,84 @@ pub const Host = struct {
     fn restoreSignals(self: *Host) void {
         for (signals, &self.old_actions) |sig, *old| posix.sigaction(sig, old, null);
     }
+
+    /// SIGCHLD wakes `next`. Ctrl+C and Ctrl+\ in a guest that leaves them
+    /// to the terminal reach the whole job, and are not for this process:
+    /// a handler, because an ignored signal would stay ignored in the guest.
+    fn installGuestSignals(self: *Host) void {
+        for (guest_signals, &self.old_guest_actions) |sig, *old| {
+            const act: posix.Sigaction = .{
+                .handler = .{ .handler = if (sig == .CHLD) onSignal else onIgnored },
+                .mask = posix.sigemptyset(),
+                .flags = posix.SA.RESTART | posix.SA.NOCLDSTOP,
+            };
+            posix.sigaction(sig, &act, old);
+        }
+    }
+
+    fn restoreGuestSignals(self: *Host) void {
+        for (guest_signals, &self.old_guest_actions) |sig, *old| posix.sigaction(sig, old, null);
+    }
 };
 
 const signals = [_]posix.SIG{ .WINCH, .TERM, .HUP, .INT, .TSTP, .CONT };
+const guest_signals = [_]posix.SIG{ .INT, .QUIT, .CHLD };
 var signal_pipe: [2]posix.fd_t = .{ -1, -1 };
 
-/// What the panic hook needs to put the terminal back while a Host holds it.
+/// What the panic hook needs to put the terminal back, while a Host holds it
+/// or has lent it.
 const Held = struct {
     input: posix.fd_t,
     output: posix.fd_t,
     saved: posix.termios,
     options: Host.Options,
+    /// Another program has the terminal, or had it last.
+    lent: bool = false,
+    guest: ?posix.pid_t = null,
+    /// The job was continued with `bg` while the guest ran, so the terminal
+    /// is the shell's.
+    background: bool = false,
+    /// What F_GETFL said of the two files before the guest, which shares
+    /// them and can leave O_NONBLOCK on.
+    input_flags: ?c_int = null,
+    output_flags: ?c_int = null,
+
+    /// Ends the guest if it still runs, and undoes what it did to the
+    /// terminal other than its modes. False when the terminal is the
+    /// shell's that runs this job. System calls only, for the panic hook.
+    ///
+    /// A shell in the guest makes its own process group the foreground one,
+    /// and when it is killed, or outlives the guest, that stays so. This
+    /// process would be stopped at its next change of modes. So it takes the
+    /// foreground back and ends what is left in that group, which would go
+    /// on using the terminal.
+    fn reclaim(h: Held) bool {
+        if (h.input_flags) |f| _ = system.fcntl(h.input, posix.F.SETFL, f);
+        if (h.output_flags) |f| _ = system.fcntl(h.output, posix.F.SETFL, f);
+        const own = getpgrp();
+        const foreground = tcgetpgrp(h.input);
+        // Negative: the terminal has closed.
+        const lost = foreground > 1 and foreground != own;
+        const shell = lost and (h.background or
+            foreground == getsid(0) or foreground == getpgid(getppid()));
+        if (!lost and h.guest == null) return true;
+
+        // From the background, taking the foreground stops this process, and
+        // so does a guest there that puts its modes back.
+        const ignore: posix.Sigaction = .{
+            .handler = .{ .handler = posix.SIG.IGN },
+            .mask = posix.sigemptyset(),
+            .flags = 0,
+        };
+        var ttou: posix.Sigaction = undefined;
+        posix.sigaction(.TTOU, &ignore, &ttou);
+        defer posix.sigaction(.TTOU, &ttou, null);
+        if (lost and !shell) _ = tcsetpgrp(h.input, own);
+        endGuest(h.guest, if (lost and !shell) foreground else null);
+        // A shell gives the foreground to the group it got it from.
+        if (lost and !shell) _ = tcsetpgrp(h.input, own);
+        return !shell;
+    }
 };
 var held: ?Held = null;
 
@@ -502,6 +809,118 @@ fn isSuspendKey(event: Host.Event) bool {
         !k.mods.shift and !k.mods.super;
 }
 
+/// Lets SIGTSTP stop the process; returns the action to put back.
+fn defaultStop() posix.Sigaction {
+    const default: posix.Sigaction = .{
+        .handler = .{ .handler = posix.SIG.DFL },
+        .mask = posix.sigemptyset(),
+        .flags = 0,
+    };
+    var ours: posix.Sigaction = undefined;
+    posix.sigaction(.TSTP, &default, &ours);
+    return ours;
+}
+
+fn guestStdio(fd: posix.fd_t, standard: posix.fd_t) std.process.SpawnOptions.StdIo {
+    if (fd == standard) return .inherit;
+    return .{ .file = .{ .handle = fd, .flags = .{ .nonblocking = false } } };
+}
+
+/// How the child `pid` ended; null while it runs.
+fn reap(pid: posix.pid_t) ?std.process.Child.Term {
+    var status: i32 = 0;
+    const rc = system.waitpid(pid, &status, posix.W.NOHANG);
+    // Reaped by other code of this process: how it ended is lost.
+    if (posix.errno(rc) != .SUCCESS) return .{ .unknown = 0 };
+    if (rc == 0) return null;
+    return std.Io.Threaded.statusToTerm(@bitCast(status));
+}
+
+const guest_grace_ms = 1000;
+
+/// Ends the child `pid` with SIGTERM, so that an editor can keep its
+/// recovery file, and the process group `group` with SIGHUP, as when its
+/// terminal closes; then both with SIGKILL.
+fn endGuest(pid: ?posix.pid_t, group: ?posix.pid_t) void {
+    const step_ms = 10;
+    // One entry that is skipped, because some kernels check the address of
+    // an empty list as well.
+    var nothing = [_]posix.pollfd{.{ .fd = -1, .events = 0, .revents = 0 }};
+    var child = pid;
+    for ([_][2]posix.SIG{ .{ .TERM, .HUP }, .{ .KILL, .KILL } }) |sig| {
+        // A stopped process gets the first signal only once it is continued.
+        if (child) |p| {
+            _ = system.kill(p, sig[0]);
+            _ = system.kill(p, .CONT);
+        }
+        if (group) |g| {
+            _ = system.kill(-g, sig[1]);
+            _ = system.kill(-g, .CONT);
+        }
+        for (0..guest_grace_ms / step_ms) |_| {
+            if (child) |p| if (reap(p) != null) {
+                child = null;
+            };
+            // Signal 0 only asks whether the group exists.
+            const group_gone = if (group) |g|
+                posix.errno(system.kill(-g, @fromBackingInt(0))) == .SRCH
+            else
+                true;
+            if (child == null and group_gone) return;
+            _ = posix.poll(&nothing, step_ms) catch {};
+        }
+    }
+}
+
+/// Turns off what a full-screen program can have left on when it ended
+/// without cleaning up, on the screen it was on, then goes to the primary
+/// screen. Changes nothing after a program that did clean up.
+const guest_reset =
+    // Ends a sequence that was cut off, and a held-back frame.
+    "\x1b\\\x1b[?2026l" ++
+    // Mouse, focus and paste, colour scheme and size reports.
+    "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l\x1b[?1016l" ++
+    "\x1b[?1004l\x1b[?2004l\x1b[?2031l\x1b[?2048l" ++
+    // Keys: Kitty flags, xterm's modifyOtherKeys, cursor keys and keypad.
+    "\x1b[=0u\x1b[>4;0m\x1b[?1l\x1b>" ++
+    // Drawing: insert, reversed screen, origin and wrap, ASCII, style.
+    "\x1b[4l\x1b[?5l\x1b[?6l\x1b[?7h\x1b(B\x0f\x1b[0m" ++
+    // Setting the margins moves the cursor.
+    "\x1b7\x1b[r\x1b8" ++
+    "\x1b[0 q\x1b[?25h\x1b[?1049l" ++
+    // Each screen has Kitty flags of its own.
+    "\x1b[=0u";
+
+/// `no` for the terminals known not to take a clipboard write.
+fn clipboardOf(env: *const std.process.Environ.Map) Host.Clipboard {
+    const name = env.get("TERM") orelse "";
+    for ([_][]const u8{ "linux", "dumb" }) |x| if (std.mem.eql(u8, name, x)) return .no;
+    const program = env.get("TERM_PROGRAM") orelse "";
+    return if (std.mem.eql(u8, program, "Apple_Terminal")) .no else .unknown;
+}
+
+/// TMUX is not passed on over SSH; TERM is.
+fn inTmux(env: *const std.process.Environ.Map) bool {
+    if (env.get("TMUX")) |tmux| if (tmux.len > 0) return true;
+    return std.mem.startsWith(u8, env.get("TERM") orelse "", "tmux");
+}
+
+/// OSC 52 with `data` in base64. tmux takes that itself with its option
+/// `set-clipboard on`, and passes on a wrapped one with `allow-passthrough
+/// on`. It does not say which is on, so it gets both: with both on, the
+/// terminal gets the same text twice.
+fn writeClipboard(w: *std.Io.Writer, data: []const u8, tmux: bool) !void {
+    const base64 = &std.base64.standard.Encoder;
+    try w.writeAll("\x1b]52;c;");
+    try base64.encodeWriter(w, data);
+    try w.writeAll("\x1b\\");
+    if (!tmux) return;
+    // Inside the wrapper every ESC is doubled.
+    try w.writeAll("\x1bPtmux;\x1b\x1b]52;c;");
+    try base64.encodeWriter(w, data);
+    try w.writeAll("\x1b\x1b\\\x1b\\");
+}
+
 const leave_max = 64;
 
 /// Turns off the modes `enter` set, then leaves the alternate screen.
@@ -520,6 +939,8 @@ fn onSignal(sig: posix.SIG) callconv(.c) void {
     const byte = [1]u8{@truncate(@backingInt(sig))};
     _ = system.write(signal_pipe[1], &byte, byte.len);
 }
+
+fn onIgnored(_: posix.SIG) callconv(.c) void {}
 
 fn openSignalPipe() !void {
     var fds: [2]posix.fd_t = undefined;
@@ -546,6 +967,18 @@ fn closeSignalPipe() void {
     signal_pipe = .{ -1, -1 };
 }
 
+extern "c" fn getpgrp() posix.pid_t;
+extern "c" fn getpgid(pid: posix.pid_t) posix.pid_t;
+extern "c" fn getppid() posix.pid_t;
+extern "c" fn getsid(pid: posix.pid_t) posix.pid_t;
+extern "c" fn tcgetpgrp(fd: posix.fd_t) posix.pid_t;
+extern "c" fn tcsetpgrp(fd: posix.fd_t, group: posix.pid_t) c_int;
+
+fn fileFlags(fd: posix.fd_t) ?c_int {
+    const rc = system.fcntl(fd, posix.F.GETFL, @as(c_int, 0));
+    return if (posix.errno(rc) == .SUCCESS) rc else null;
+}
+
 fn windowSize(fd: posix.fd_t) ?Host.Size {
     var ws: posix.winsize = .{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
     if (posix.errno(system.ioctl(fd, posix.T.IOCGWINSZ, @intFromPtr(&ws))) != .SUCCESS) return null;
@@ -569,6 +1002,7 @@ fn pipeHost(fd: posix.fd_t, in_buf: []u8) Host {
         .out = undefined,
         .out_buf = &.{},
         .in_buf = in_buf,
+        .probing = false,
     };
 }
 
@@ -681,6 +1115,23 @@ test "leaveSequence undoes the modes the options set" {
     for (cases) |c| {
         var buf: [leave_max]u8 = undefined;
         try testing.expectEqualStrings(c.want, leaveSequence(c.options, &buf));
+    }
+}
+
+test "a clipboard write is one sequence, with a wrapped copy in tmux" {
+    const cases = [_]struct { tmux: bool, want: []const u8 }{
+        .{ .tmux = false, .want = "\x1b]52;c;G1xhB/8=\x1b\\" },
+        .{
+            .tmux = true,
+            .want = "\x1b]52;c;G1xhB/8=\x1b\\" ++
+                "\x1bPtmux;\x1b\x1b]52;c;G1xhB/8=\x1b\x1b\\\x1b\\",
+        },
+    };
+    for (cases) |c| {
+        var buf: [128]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try writeClipboard(&w, "\x1b\\a\x07\xff", c.tmux);
+        try testing.expectEqualStrings(c.want, w.buffered());
     }
 }
 
