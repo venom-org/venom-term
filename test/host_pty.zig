@@ -98,6 +98,8 @@ pub fn main(init: std.process.Init) !void {
     try childCrashes(gpa, lender);
     try childStops(gpa, lender);
     try childOutlivesHost(gpa, lender);
+    try childTakesForeground(gpa, lender);
+    try terminalCloses(gpa, lender);
     for (std.enums.values(PanicMoment)) |moment| try panicAround(gpa, lender, moment);
     try clipboard(gpa, lender);
     try legacyTerminal(gpa, lender);
@@ -145,6 +147,8 @@ fn childCrashes(gpa: std.mem.Allocator, lender: [:0]const u8) !void {
     try run.send("x");
     try run.waitFor("ended terminated with signal KILL");
     try run.waitFor("size 40x10");
+    // The child made the terminal's file nonblocking.
+    try run.waitFor("blocking true");
     try run.expectHeld();
     try run.expectReports();
     try run.send("q");
@@ -179,13 +183,61 @@ fn childOutlivesHost(gpa: std.mem.Allocator, lender: [:0]const u8) !void {
     try run.expectRestored();
 }
 
-const PanicMoment = enum { child_runs, child_continued, child_ended, child_crashed };
+/// A child that makes itself the foreground job, as an interactive shell
+/// does, and is killed: the host is in the foreground again, not stopped.
+fn childTakesForeground(gpa: std.mem.Allocator, lender: [:0]const u8) !void {
+    for ([_]enum { child_killed, host_terminated }{ .child_killed, .host_terminated }) |end| {
+        var run = try Run.start(gpa, lender, .kitty);
+        defer run.deinit();
+        try run.startChild();
+        try run.send("g");
+        try run.waitFor("guest alone");
+        switch (end) {
+            .child_killed => {
+                try run.send("x");
+                try run.waitFor("ended terminated with signal KILL");
+                try run.expectHeld();
+                try expect(try run.job() == run.host, "host in the foreground");
+                try run.send("q");
+            },
+            .host_terminated => {
+                if (std.c.kill(run.host, .TERM) != 0) return error.KillFailed;
+                run.lent = true;
+            },
+        }
+        try run.waitExit(0);
+        try run.expectRestored();
+    }
+}
+
+/// The host says that the child has ended and then that it should quit; an
+/// error would end it with another status.
+fn terminalCloses(gpa: std.mem.Allocator, lender: [:0]const u8) !void {
+    var run = try Run.start(gpa, lender, .kitty);
+    defer run.deinit();
+    try run.startChild();
+    run.closeTerminal();
+    try run.waitExit(0);
+}
+
+const PanicMoment = enum {
+    child_runs,
+    child_in_foreground,
+    child_continued,
+    child_ended,
+    child_crashed,
+};
 
 fn panicAround(gpa: std.mem.Allocator, lender: [:0]const u8, moment: PanicMoment) !void {
     var run = try Run.start(gpa, lender, .kitty);
     defer run.deinit();
     switch (moment) {
         .child_runs => try run.startChild(),
+        .child_in_foreground => {
+            try run.startChild();
+            try run.send("g");
+            try run.waitFor("guest alone");
+        },
         .child_continued => try run.stopAndContinueChild(),
         .child_ended, .child_crashed => {
             try run.startChild();
@@ -193,10 +245,10 @@ fn panicAround(gpa: std.mem.Allocator, lender: [:0]const u8, moment: PanicMoment
             try run.waitFor("ended");
         },
     }
-    if (std.c.kill(try run.job(), .USR1) != 0) return error.KillFailed;
+    if (std.c.kill(run.host, .USR1) != 0) return error.KillFailed;
     // Also waits for the end of output: the child is gone as well.
     try run.waitExit(128 + @as(u8, @intCast(@backingInt(posix.SIG.ABRT))));
-    run.lent = moment == .child_runs or moment == .child_continued;
+    run.lent = moment != .child_ended and moment != .child_crashed;
     try run.expectRestored();
 }
 
@@ -255,6 +307,8 @@ const Run = struct {
     copied: std.ArrayList(u8) = .empty,
     /// The host ended while a child had the terminal.
     lent: bool = false,
+    /// The program, set once it has started a child.
+    host: posix.pid_t = -1,
 
     /// `legacy` answers no question about Kitty keyboard flags and does not
     /// say that it takes clipboard writes.
@@ -309,6 +363,13 @@ const Run = struct {
                 std.c._exit(127);
             }
             _ = std.c.setpgid(job_pid, job_pid);
+            // Stays to report the status when the terminal closes.
+            const ignore_hup: posix.Sigaction = .{
+                .handler = .{ .handler = posix.SIG.IGN },
+                .mask = posix.sigemptyset(),
+                .flags = 0,
+            };
+            posix.sigaction(.HUP, &ignore_hup, null);
             var status: c_int = 0;
             while (std.c.waitpid(job_pid, &status, 0) != job_pid) {}
             const st: u32 = @bitCast(status);
@@ -324,13 +385,14 @@ const Run = struct {
 
     fn deinit(self: *Run) void {
         if (!self.exited) {
+            if (self.host > 1) _ = std.c.kill(self.host, .KILL);
             if (self.job()) |pgrp| {
                 if (pgrp != self.pid) _ = std.c.kill(-pgrp, .KILL);
             } else |_| {}
             _ = std.c.kill(self.pid, .KILL);
             _ = std.c.waitpid(self.pid, null, 0);
         }
-        _ = std.c.close(self.master);
+        if (self.master >= 0) _ = std.c.close(self.master);
         self.output.deinit(self.gpa);
         self.copied.deinit(self.gpa);
         self.vt.deinit();
@@ -379,8 +441,15 @@ const Run = struct {
     /// Has the host start its child, once the terminal's answers are in.
     fn startChild(self: *Run) !void {
         try self.waitFor("keyboard kitty");
+        self.host = try self.job();
         try self.send("e");
         try self.waitFor("guest ready");
+    }
+
+    fn closeTerminal(self: *Run) void {
+        _ = std.c.close(self.master);
+        self.master = -1;
+        self.pumped = false;
     }
 
     fn stopAndContinueChild(self: *Run) !void {
@@ -482,7 +551,7 @@ const Run = struct {
             if (!self.exited and std.c.waitpid(self.pid, &status, std.c.W.NOHANG) == self.pid) self.exited = true;
             // Never wait on the master here: the kernel holds up the close of
             // the last slave descriptor while a reader waits on the master.
-            const open = try self.pump(0);
+            const open = self.master >= 0 and try self.pump(0);
             if (self.exited and !open) break;
             if (!self.pumped) {
                 sleepMs(step_ms);

@@ -49,6 +49,8 @@ pub fn main(init: std.process.Init) !void {
         try line(surface, 3, "clipboard {t}", .{host.clipboard});
         try line(surface, 4, "worked {}", .{worked});
         try line(surface, 5, "{s}", .{status});
+        const flags = posix.system.fcntl(posix.STDOUT_FILENO, posix.F.GETFL, @as(c_int, 0));
+        try line(surface, 6, "blocking {}", .{flags & nonblock == 0});
         try host.present();
 
         const event = (try host.next(20)) orelse {
@@ -56,7 +58,9 @@ pub fn main(init: std.process.Init) !void {
             continue;
         };
         switch (event) {
-            .quit => return,
+            // A hangup ends the child too: the host has to say so, and then
+            // that it has no terminal any more.
+            .quit => |why| if (!lent or why != .hangup) return,
             .ended => |how| {
                 lent = false;
                 status = try std.fmt.bufPrint(&status_buf, "ended {f}", .{how});
@@ -93,7 +97,10 @@ fn line(surface: *term.Surface, y: u16, comptime format: []const u8, args: anyty
     try surface.text(.{ .y = y, .width = surface.width, .height = 1 }, text, .{});
 }
 
-/// `q` ends it, `x` crashes it, `z` suspends it as Ctrl+Z would.
+const nonblock: c_int = @bitCast(posix.O{ .NONBLOCK = true });
+
+/// `q` ends it, `x` crashes it, `z` suspends it as Ctrl+Z would, and `g`
+/// makes it the foreground job, as an interactive shell does with itself.
 fn guest() !void {
     const saved = try posix.tcgetattr(posix.STDIN_FILENO);
     try takeTerminal(saved);
@@ -106,7 +113,23 @@ fn guest() !void {
         if (try posix.read(posix.STDIN_FILENO, &byte) == 0) return;
         switch (byte[0]) {
             'q' => return giveBack(saved),
-            'x' => try posix.raise(.KILL),
+            'x' => {
+                _ = posix.system.fcntl(posix.STDOUT_FILENO, posix.F.SETFL, nonblock);
+                try posix.raise(.KILL);
+            },
+            'g' => {
+                const own = std.c.getpid();
+                _ = std.c.setpgid(0, 0);
+                var ttou = posix.sigemptyset();
+                posix.sigaddset(&ttou, .TTOU);
+                posix.sigprocmask(posix.SIG.BLOCK, &ttou, null);
+                _ = std.c.ioctl(
+                    posix.STDIN_FILENO,
+                    @bitCast(@as(u32, posix.T.IOCSPGRP)),
+                    @intFromPtr(&own),
+                );
+                write("guest alone");
+            },
             'z' => {
                 try giveBack(saved);
                 try posix.kill(0, .TSTP);

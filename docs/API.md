@@ -480,7 +480,11 @@ program, and so is input that the program left unread. The program belongs to th
 shell continues both, whatever `suspend_key` says. While it runs, SIGINT and
 SIGQUIT are for the program alone and the Host has the handler for SIGCHLD.
 `deinit()` and the panic hook end a program that still has the terminal (SIGTERM,
-and SIGKILL after a second), then restore the terminal.
+and SIGKILL after a second), then restore the terminal. A shell or other job that
+the program leaves behind in the terminal's foreground is ended as well (SIGHUP,
+then SIGKILL), so `next` can take up to two seconds to return `ended` then. When
+the terminal closes while the program has it, a `quit` follows `ended`, unless
+`next` returned it before.
 
 **The clipboard.** `copy(data)` writes the host terminal's clipboard with OSC 52,
 which works over SSH too. The data is sent as base64, so any bytes are safe. It
