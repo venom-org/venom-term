@@ -192,8 +192,23 @@ pub fn build(b: *std.Build) void {
         const run_host = b.addRunArtifact(host);
         run_host.stdio = .inherit;
         b.step("example-host", "Run the smallest full-screen program on the terminal host").dependOn(&run_host.step);
-        // Drives example-host on a pty: a frame, keys, a resize, and the
-        // terminal restored after a quit and after SIGTERM.
+        // Hands the terminal to itself in the part of a full-screen child.
+        const host_guest = b.addExecutable(
+            .{
+                .name = "host-guest",
+                .root_module = b.createModule(
+                    .{
+                        .root_source_file = b.path("test/host_guest.zig"),
+                        .target = target,
+                        .optimize = optimize,
+                    },
+                ),
+            },
+        );
+        host_guest.root_module.addImport("venom-term", term);
+        // Drives both on a pty: a frame, keys, a resize, the terminal
+        // restored after a quit and after SIGTERM, a child that has the
+        // terminal, and a clipboard write.
         const host_pty = b.addExecutable(
             .{
                 .name = "host-pty",
@@ -210,6 +225,7 @@ pub fn build(b: *std.Build) void {
         host_pty.root_module.addImport("vt", vt);
         const run_host_pty = b.addRunArtifact(host_pty);
         run_host_pty.addArtifactArg(host);
+        run_host_pty.addArtifactArg(host_guest);
         b.step("test-host", "Run the terminal host pty test").dependOn(&run_host_pty.step);
         tests.dependOn(&run_host_pty.step);
     }

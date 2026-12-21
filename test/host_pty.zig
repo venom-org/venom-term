@@ -3,8 +3,11 @@
 //! leave the terminal as it found it when it quits, gets SIGTERM or panics,
 //! and hand the terminal back while suspended. The example runs as a job
 //! under a stand-in shell, so that Ctrl-Z stops it as it would in a shell.
+//! The second program (test/host_guest.zig) hands the terminal to a
+//! full-screen child, writes the clipboard and shows what the terminal
+//! answered about itself.
 //!
-//!   host-pty <path to example-host>
+//!   host-pty <path to example-host> <path to host-guest>
 const std = @import("std");
 const Vt = @import("vt").Vt;
 const posix = std.posix;
@@ -16,6 +19,7 @@ extern "c" fn forkpty(
     winp: ?*const posix.winsize,
 ) c_int;
 extern "c" fn execv(path: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
+extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
 /// Every wait gives up after this long.
@@ -24,13 +28,14 @@ const step_ms = 20;
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (args.len < 2) return error.MissingProgram;
+    if (args.len < 3) return error.MissingProgram;
     const program = try init.arena.allocator().dupeSentinel(u8, args[1], 0);
+    const lender = try init.arena.allocator().dupeSentinel(u8, args[2], 0);
     const gpa = init.gpa;
 
     // Quits on a key, after keys and a resize.
     {
-        var run = try Run.start(gpa, program);
+        var run = try Run.start(gpa, program, .kitty);
         defer run.deinit();
         try run.waitFor("size 40x10");
         try run.expectHeld();
@@ -54,7 +59,7 @@ pub fn main(init: std.process.Init) !void {
     }
     // Ctrl-Z hands the terminal back while stopped; SIGCONT redraws.
     {
-        var run = try Run.start(gpa, program);
+        var run = try Run.start(gpa, program, .kitty);
         defer run.deinit();
         try run.waitFor("size 40x10");
         try run.send("a");
@@ -72,7 +77,7 @@ pub fn main(init: std.process.Init) !void {
     }
     // Quits on SIGTERM.
     {
-        var run = try Run.start(gpa, program);
+        var run = try Run.start(gpa, program, .kitty);
         defer run.deinit();
         try run.waitFor("size 40x10");
         try run.expectHeld();
@@ -82,13 +87,152 @@ pub fn main(init: std.process.Init) !void {
     }
     // A panic restores the terminal through the panic hook.
     {
-        var run = try Run.start(gpa, program);
+        var run = try Run.start(gpa, program, .kitty);
         defer run.deinit();
         try run.waitFor("size 40x10");
         try run.send("!");
         try run.waitExit(128 + @as(u8, @intCast(@backingInt(posix.SIG.ABRT))));
         try run.expectRestored();
     }
+    try childEnds(gpa, lender);
+    try childCrashes(gpa, lender);
+    try childStops(gpa, lender);
+    try childOutlivesHost(gpa, lender);
+    for (std.enums.values(PanicMoment)) |moment| try panicAround(gpa, lender, moment);
+    try clipboard(gpa, lender);
+    try legacyTerminal(gpa, lender);
+}
+
+/// A child gets a cooked terminal and every key; then the host has its
+/// modes, the new size and its picture back.
+fn childEnds(gpa: std.mem.Allocator, lender: [:0]const u8) !void {
+    var run = try Run.start(gpa, lender, .kitty);
+    defer run.deinit();
+    try run.startChild();
+    try run.waitFor("cooked true");
+    try run.send("abc");
+    try run.waitFor("got abc");
+    try run.resize(50, 12);
+    // What Ctrl+C and Ctrl+\\ send to the whole job of a cooked child.
+    for ([_]posix.SIG{ .INT, .QUIT }) |sig| {
+        if (std.c.kill(try run.job(), sig) != 0) return error.KillFailed;
+    }
+    sleepMs(300);
+    try run.send("q");
+    try run.waitFor("ended exited with code 0");
+    try run.waitFor("size 50x12");
+    try run.waitFor("worked true");
+    // The last key the host saw is the one that started the child.
+    try run.waitFor("key e");
+    try run.expectHeld();
+    try run.expectReports();
+    try run.send("\x1b[98;5u");
+    try run.waitFor("key b");
+    // A child that cannot start leaves the host as it was.
+    try run.send("m");
+    try run.waitFor("error FileNotFound");
+    try run.waitFor("key m");
+    try run.expectHeld();
+    try run.send("q");
+    try run.waitExit(0);
+    try run.expectRestored();
+}
+
+fn childCrashes(gpa: std.mem.Allocator, lender: [:0]const u8) !void {
+    var run = try Run.start(gpa, lender, .kitty);
+    defer run.deinit();
+    try run.startChild();
+    try run.send("x");
+    try run.waitFor("ended terminated with signal KILL");
+    try run.waitFor("size 40x10");
+    try run.expectHeld();
+    try run.expectReports();
+    try run.send("q");
+    try run.waitExit(0);
+    try run.expectRestored();
+}
+
+/// Ctrl+Z in the child stops the host with it, and both go on.
+fn childStops(gpa: std.mem.Allocator, lender: [:0]const u8) !void {
+    var run = try Run.start(gpa, lender, .kitty);
+    defer run.deinit();
+    try run.stopAndContinueChild();
+    try run.send("abc");
+    try run.waitFor("got abc");
+    try run.send("q");
+    try run.waitFor("ended exited with code 0");
+    try run.expectHeld();
+    try run.expectReports();
+    try run.send("q");
+    try run.waitExit(0);
+    try run.expectRestored();
+}
+
+/// SIGTERM to the host alone ends the child too.
+fn childOutlivesHost(gpa: std.mem.Allocator, lender: [:0]const u8) !void {
+    var run = try Run.start(gpa, lender, .kitty);
+    defer run.deinit();
+    try run.startChild();
+    if (std.c.kill(try run.job(), .TERM) != 0) return error.KillFailed;
+    try run.waitExit(0);
+    run.lent = true;
+    try run.expectRestored();
+}
+
+const PanicMoment = enum { child_runs, child_continued, child_ended, child_crashed };
+
+fn panicAround(gpa: std.mem.Allocator, lender: [:0]const u8, moment: PanicMoment) !void {
+    var run = try Run.start(gpa, lender, .kitty);
+    defer run.deinit();
+    switch (moment) {
+        .child_runs => try run.startChild(),
+        .child_continued => try run.stopAndContinueChild(),
+        .child_ended, .child_crashed => {
+            try run.startChild();
+            try run.send(if (moment == .child_ended) "q" else "x");
+            try run.waitFor("ended");
+        },
+    }
+    if (std.c.kill(try run.job(), .USR1) != 0) return error.KillFailed;
+    // Also waits for the end of output: the child is gone as well.
+    try run.waitExit(128 + @as(u8, @intCast(@backingInt(posix.SIG.ABRT))));
+    run.lent = moment == .child_runs or moment == .child_continued;
+    try run.expectRestored();
+}
+
+fn clipboard(gpa: std.mem.Allocator, lender: [:0]const u8) !void {
+    var run = try Run.start(gpa, lender, .kitty);
+    defer run.deinit();
+    try run.waitFor("keyboard kitty");
+    try run.waitFor("clipboard yes");
+    try run.send("c");
+    try run.waitFor("key c");
+    const text = "a\x1b]0;title\x07\x1b\\\r\n\x00\xff";
+    try expect(std.mem.eql(u8, run.copied.items, text), "the clipboard holds the copied text");
+    var base64: [64]u8 = undefined;
+    var sequence: [96]u8 = undefined;
+    const want = try std.fmt.bufPrint(
+        &sequence,
+        "\x1b]52;c;{s}\x1b\\",
+        .{std.base64.standard.Encoder.encode(&base64, text)},
+    );
+    try expect(std.mem.count(u8, run.output.items, want) == 1, "one clipboard sequence");
+    // Over the limit: an error, and nothing on the terminal.
+    try run.send("l");
+    try run.waitFor("error ClipboardTooLarge");
+    try expect(std.mem.count(u8, run.output.items, "]52;") == 1, "no second clipboard write");
+    try run.send("q");
+    try run.waitExit(0);
+    try run.expectRestored();
+}
+
+fn legacyTerminal(gpa: std.mem.Allocator, lender: [:0]const u8) !void {
+    var run = try Run.start(gpa, lender, .legacy);
+    defer run.deinit();
+    try run.waitFor("keyboard legacy");
+    try run.waitFor("clipboard unknown");
+    try run.send("q");
+    try run.waitExit(0);
 }
 
 fn sleepMs(ms: u32) void {
@@ -106,15 +250,34 @@ const Run = struct {
     vt: Vt,
     /// Everything the program wrote.
     output: std.ArrayList(u8) = .empty,
+    terminal: Terminal,
+    /// The last clipboard write the terminal took.
+    copied: std.ArrayList(u8) = .empty,
+    /// The host ended while a child had the terminal.
+    lent: bool = false,
 
-    fn start(gpa: std.mem.Allocator, program: [:0]const u8) !*Run {
+    /// `legacy` answers no question about Kitty keyboard flags and does not
+    /// say that it takes clipboard writes.
+    const Terminal = enum { kitty, legacy };
+
+    fn start(gpa: std.mem.Allocator, program: [:0]const u8, terminal: Terminal) !*Run {
         const self = try gpa.create(Run);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .master = -1, .pid = -1, .vt = undefined };
+        self.* = .{
+            .gpa = gpa,
+            .master = -1,
+            .pid = -1,
+            .vt = undefined,
+            .terminal = terminal,
+        };
         self.vt = try Vt.init(gpa, .{
             .cols = 40,
             .rows = 10,
-            .callbacks = .{ .context = self, .write_pty = reply },
+            .callbacks = .{
+                .context = self,
+                .write_pty = reply,
+                .clipboard_write = if (terminal == .kitty) copy else null,
+            },
         });
         errdefer self.vt.deinit();
         const ws: posix.winsize = .{ .row = 10, .col = 40, .xpixel = 0, .ypixel = 0 };
@@ -123,6 +286,8 @@ const Run = struct {
         if (pid < 0) return error.ForkPtyFailed;
         if (pid == 0) {
             _ = setenv("TERM", "xterm-256color", 1);
+            _ = unsetenv("TERM_PROGRAM");
+            _ = unsetenv("TMUX");
             // A shell that runs the program as a foreground job and exits
             // with its status (128 + the signal when one killed it).
             const job_pid = std.c.fork();
@@ -167,6 +332,7 @@ const Run = struct {
         }
         _ = std.c.close(self.master);
         self.output.deinit(self.gpa);
+        self.copied.deinit(self.gpa);
         self.vt.deinit();
         self.gpa.destroy(self);
     }
@@ -199,7 +365,33 @@ const Run = struct {
     /// Answers the program's terminal queries, as a real terminal would.
     fn reply(ctx: ?*anyopaque, bytes: []const u8) void {
         const self: *Run = @ptrCast(@alignCast(ctx.?));
+        if (self.terminal == .legacy and std.mem.startsWith(u8, bytes, "\x1b[?") and
+            bytes[bytes.len - 1] == 'u') return;
         _ = std.c.write(self.master, bytes.ptr, bytes.len);
+    }
+
+    fn copy(ctx: ?*anyopaque, write: Vt.ClipboardWrite) void {
+        const self: *Run = @ptrCast(@alignCast(ctx.?));
+        self.copied.clearRetainingCapacity();
+        self.copied.appendSlice(self.gpa, write.data) catch @panic("out of memory");
+    }
+
+    /// Has the host start its child, once the terminal's answers are in.
+    fn startChild(self: *Run) !void {
+        try self.waitFor("keyboard kitty");
+        try self.send("e");
+        try self.waitFor("guest ready");
+    }
+
+    fn stopAndContinueChild(self: *Run) !void {
+        try self.startChild();
+        try self.send("z");
+        try self.waitStopped();
+        self.lent = true;
+        try self.expectRestored();
+        self.lent = false;
+        if (std.c.kill(-(try self.job()), .CONT) != 0) return error.KillFailed;
+        try self.waitFor("guest again");
     }
 
     fn send(self: *Run, bytes: []const u8) !void {
@@ -318,6 +510,12 @@ const Run = struct {
         try expect((try self.vt.inputModes()).kitty_flags == 1, "kitty flags pushed");
     }
 
+    /// The modes host_guest.zig asks for on top of the usual ones.
+    fn expectReports(self: *Run) !void {
+        const modes = try self.vt.inputModes();
+        try expect(modes.mouse_tracking and modes.bracketed_paste, "mouse and paste on");
+    }
+
     /// A new pty's line discipline is cooked; the program must leave it so.
     fn expectRestored(self: *Run) !void {
         const t = try posix.tcgetattr(self.master);
@@ -330,10 +528,10 @@ const Run = struct {
         const modes = try self.vt.inputModes();
         // Each screen keeps its own Kitty flags, so leaving the alternate
         // screen hides a missing pop: look for the pop after the last push.
-        const push = std.mem.lastIndexOf(u8, self.output.items, "\x1b[>") orelse
+        const push = std.mem.lastIndexOf(u8, self.output.items, "\x1b[>1u") orelse
             return expect(false, "kitty flags pushed");
         try expect(
-            std.mem.indexOfPos(u8, self.output.items, push, "\x1b[<u") != null,
+            self.lent or std.mem.indexOfPos(u8, self.output.items, push, "\x1b[<u") != null,
             "kitty flags popped",
         );
         try expect(modes.kitty_flags == 0, "no kitty flags on the primary screen");

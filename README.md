@@ -31,7 +31,8 @@ for `Surface`, `Input`, `Host`, `Vt`, `VtView`, `widgets` and `theme`; headless
 daemons import the separate `vt` module with the `headless` build option. Both
 use Venom-owned types.
 `Host` gives a small full-screen program its terminal: raw mode, events,
-suspend and restore ([guide](docs/API.md#host-a-small-full-screen-programs-terminal)).
+suspend and restore, a handover to another program such as an editor, and
+clipboard writes ([guide](docs/API.md#host-a-small-full-screen-programs-terminal)).
 `widgets` draws layout, boxes, a grouped list, text input and a completion
 dropdown (with a directory-path source) into a Surface
 ([guide](docs/API.md#widgets-v0)). `theme` holds the colour themes: the brand's

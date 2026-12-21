@@ -455,10 +455,55 @@ terminal when the program's root file has `pub const panic = term.Host.panic;`
 per process: it owns the handlers for those signals, SIGCONT and SIGWINCH
 while it lives. It connects to nothing. `Host.rawMode(termios)` returns the
 raw-mode settings it uses (as `cfmakeraw` makes them), for a program that
-drives its terminal without a Host.
+drives its terminal without a Host. Call a Host from one thread only.
+
+**Another program on the terminal.** `run(.{ .argv = &.{ "vim", path } })`
+gives the whole terminal to another full-screen program and returns once it has
+started, or with the reason why it cannot (`error.FileNotFound` when there is no
+such program; the Host then has the terminal back). `argv` is started without a
+shell; `cwd` and `env` are optional. Go on calling `next` or `nextWith`: they
+still wait, time out and return `ready` and `quit`, but the Host reads no input,
+and `present` writes nothing. When the program has ended, whatever way it did,
+`next` returns `ended` with its `std.process.Child.Term`:
+
+```zig
+host.run(.{ .argv = &.{ "vim", path } }) catch |err| return report(err);
+// ... in the event loop, which goes on meanwhile:
+.ended => |how| if (how.success()) try readBack(path),
+```
+
+By then the Host has turned off what the program may have left on, has its own
+modes again and `surface` has the terminal's size. A `resize` event follows if
+that changed, and the next `present` repaints everything. Input that was read
+before `run` but not yet returned is dropped, because it was typed for the
+program, and so is input that the program left unread. The program belongs to the same job, so Ctrl+Z in it stops both and the
+shell continues both, whatever `suspend_key` says. While it runs, SIGINT and
+SIGQUIT are for the program alone and the Host has the handler for SIGCHLD.
+`deinit()` and the panic hook end a program that still has the terminal (SIGTERM,
+and SIGKILL after a second), then restore the terminal.
+
+**The clipboard.** `copy(data)` writes the host terminal's clipboard with OSC 52,
+which works over SSH too. The data is sent as base64, so any bytes are safe. It
+writes nothing and fails with `error.ClipboardTooLarge` above `clipboard_max`
+bytes (default 100,000; many terminals silently drop more), with
+`error.ClipboardUnsupported` when `host.clipboard` is `no`, and with
+`error.TerminalLent` while another program has the terminal. `clipboard` is `no`
+on the Linux console, a `dumb` terminal and Apple's Terminal; `yes` when the
+terminal said so (see below); otherwise `unknown`: many terminals that take a
+write do not say so, and none confirms one. In tmux the write is sent both plain
+and in tmux's wrapper, since either may be the one that is allowed; tmux passes
+on neither unless `set-clipboard` or `allow-passthrough` is `on`.
+
+**What the keyboard can do.** With `probe = true` the Host asks the terminal when
+it starts, and `next` returns `probed` once it has answered. Then
+`host.keyboard` is `kitty` when all of `kitty_flags` are active, or `legacy`:
+there Ctrl+Enter is the same byte as Enter, and Ctrl+H the same as Backspace, so
+offer other keys. Until then, and without `probe`, it is `unknown`. The same
+answer can turn `host.clipboard` into `yes`.
+
 `zig build example-host` runs the smallest program on it
 ([examples/host.zig](../examples/host.zig)); `zig build test-host` drives
-that program on a pty.
+that program, and one that hands over the terminal, on a pty.
 
 ## VtView: per-client viewport
 
@@ -783,7 +828,7 @@ A theme's public names are the stable contract:
 | `parseColor(text)` | `#rrggbb` (either case) as a `Swatch`; its ANSI fallback is the nearest of the 16 colours in the conventional xterm palette. Null for any other text. |
 | `Theme.fromJson(gpa, text, name)` | Reads a theme from JSON: `{"inherits": "trve", "kind": "dark", "roles": {...}, "hues": {...}, "ansi": [16 × "#rrggbb"]}`, every key optional. It starts from the built-in it inherits (else the one of its kind: `trve` dark, `bone` light); the colours given replace the RGB and keep the built-in's ANSI fallback. Unknown keys and names are errors (`UnknownName`, `UnknownTheme`, `BadColour`, `BadTheme`). |
 | `jsonStringify`, `writeJsonFields` | `std.json.Stringify` writes a theme as `{"kind", "roles", "hues", "ansi"}`, all `#rrggbb`; `fromJson` reads it back. `writeJsonFields(jw)` writes the same fields into an object the caller opened. |
-| `trve`, `bone` | The brand built-ins: `trve` (dark, default) and `bone` (light). Tests compare their roles and hues with `src/brand/tokens.json` (`accent` and `red` are blood, `orange` ember, `green` lichen, `cyan` verdigris, `blue` frost, `yellow` gold, `purple` is `ansi-5`). The `logo-*` tokens have no role, on purpose: they are brand guidance for the logo files. |
+| `trve`, `bone` | The brand built-ins: `trve` (dark, default) and `bone` (light). Tests compare their roles and hues with `src/brand/tokens.json` (`accent` and `red` are blood, `orange` ember, `green` lichen, `cyan` verdigris, `blue` frost, `yellow` gold, `purple` is `ansi-5`). The `logo-*` tokens have no role, on purpose: they are brand guidance for the logo files. Neither do `nightshade` and `on-nightshade`: they are one program's own signal colour, which it passes itself as `Chrome.signal_swatch`. |
 | `builtins`, `byName(name)` | Every built-in, the brand's first, then palettes ported from other projects: `catppuccin-mocha`, `catppuccin-macchiato`, `catppuccin-frappe`, `catppuccin-latte`, `tokyonight-night`, `tokyonight-storm`, `tokyonight-moon`, `tokyonight-day`, `gruvbox-dark`, `gruvbox-light`, `rose-pine`, `rose-pine-moon`, `rose-pine-dawn`. Each maps its project's palette to the roles and hues once, takes the project's own terminal palette as `ansi` and its signature colour as `accent`, and falls back to the same ANSI colours as `trve` (dark) or `bone` (light). `byName` finds any of them; `fromJson` can inherit any of them. |
 | `ported`, `Hue` | `ported(name, kind, roles, hues, accent, palette)` builds such a theme at compile time from `#rrggbb` text: every role but `accent`, `ok`, `warn`, `danger` and `info`, which are the hue `accent` names, `green`, `yellow`, `red` and `blue`. |
 | `Mode` | `none`, `ansi16`, `ansi256` or `truecolor`. `Mode.detect(backend, env)`: a non-empty `NO_COLOR` gives `none`; otherwise the first that knows wins: `backend` (what the caller learnt from the terminal, or null), `COLORTERM` (`truecolor` or `24bit`), `TERM` (`dumb` is `none`, a `-direct`, `truecolor` or `24bit` name is truecolor, a `256color` name is `ansi256`); anything else is `ansi16`. `mode.downsample(color)` turns a colour into one the mode can show: RGB to the nearest 256-palette cube or grey entry, or to the nearest of the 16 conventional ANSI colours; indices above 15 to the nearest of the 16; everything to `.default` in `none`. |
