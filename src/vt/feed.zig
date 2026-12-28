@@ -29,19 +29,25 @@
 //! byte, then libghostty's own parser runs it to ground. It counts two rows
 //! (one it may scroll, one for a new first wrap, since it may move the
 //! cursor). A sequence that scrolls by a parameter (CSI S, the CSI b repeat,
-//! CSI J) reads the anchor at once, and screen switches, RIS and history
+//! CSI J), or by the height of an image (a string that ST ends, when images
+//! are on), reads the anchor at once, and screen switches, RIS and history
 //! erasure start a new epoch as before. Should the anchor be trimmed anyway,
 //! the Vt starts a new epoch too: row numbers are never wrong, at worst
 //! renumbered.
 const std = @import("std");
 const c = @import("ghostty_c");
 const core = @import("core.zig");
+const images = @import("images.zig");
 const Vt = @import("root.zig").Vt;
 const Impl = core.Impl;
 const Error = core.Error;
 const check = core.check;
 
 pub fn feed(p: *Impl, bytes: []const u8) Error!void {
+    // A callback may feed another Vt, so the outer one comes back.
+    const outer = core.feeding;
+    core.feeding = p;
+    defer core.feeding = outer;
     var f: Feed = .{
         .p = p,
         .bytes = bytes,
@@ -192,6 +198,10 @@ const Feed = struct {
             if (stop.reached & c.GHOSTTY_TERMINAL_BOUNDARY_GROUND != 0) p.since_ground = 0;
         }
         if (p.since_ground == 0) p.maybe_osc = false;
+        if (p.alloc_refused and p.since_ground == 0) {
+            images.abandonLoad(p);
+            p.alloc_refused = false;
+        }
 
         const last = f.bytes[f.at - 1];
         const after = p.get(usize, c.GHOSTTY_TERMINAL_DATA_TOTAL_ROWS);
@@ -205,7 +215,8 @@ const Feed = struct {
         // Mode changes (and DECSTR) may turn margins on or resize.
         const remeasured = (last == 'h' or last == 'l' or last == 'p') and f.measure();
         if (remeasured or after < before or f.units > f.cap or
-            last == 'S' or last == 'b' or last == 'J') try f.settle(false);
+            last == 'S' or last == 'b' or last == 'J' or
+            (p.image_bytes != 0 and (last == '\\' or last == 0x9c))) try f.settle(false);
     }
 
     /// Reads the anchor: the rows it moved give `oldest`. A lost anchor, or
