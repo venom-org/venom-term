@@ -22,8 +22,10 @@
 //! SIGTSTP suspend the program the way a cooked terminal would: `next` puts
 //! the terminal back, stops the job, takes the terminal again once the job
 //! is continued and returns `continued`; the next `present` repaints the
-//! whole frame. One Host may be active per process: it owns the process's
-//! handlers for those signals, SIGCONT and SIGWINCH while it lives.
+//! whole frame. Images are sent again only by drawing their views again, so
+//! draw before that `present`. One Host may be active per process: it owns
+//! the process's handlers for those signals, SIGCONT and SIGWINCH while it
+//! lives.
 //!
 //! `run` hands the terminal to another full-screen program, an editor say,
 //! and `next` returns `ended` once the Host has it back. `copy` writes the
@@ -273,6 +275,7 @@ pub const Host = struct {
     /// Undoes `enter`; the Host stays usable for another `enter`.
     fn leave(self: *Host) void {
         const w = &self.out.interface;
+        self.surface.deleteImages(w) catch {};
         if (self.surface.backend) |ptr| {
             const vx: *vaxis.Vaxis = @ptrCast(@alignCast(ptr));
             vx.resetState(w) catch {};
@@ -285,8 +288,8 @@ pub const Host = struct {
     }
 
     /// The next `present` writes every cell, and the cursor shape.
-    fn repaintAll(self: *Host) void {
-        self.surface.damage = .{ .width = self.surface.width, .height = self.surface.height };
+    fn repaintAll(self: *Host) !void {
+        try self.surface.forgetImages();
         if (self.surface.backend) |ptr| {
             const vx: *vaxis.Vaxis = @ptrCast(@alignCast(ptr));
             vx.queueRefresh();
@@ -304,7 +307,7 @@ pub const Host = struct {
         // Continued, and SIGCONT handled, by the time kill returns.
         posix.sigaction(.TSTP, &ours, null);
         try self.enter(.fresh);
-        self.repaintAll();
+        try self.repaintAll();
         const pending = readSignals();
         if (pending.quit) |q| return .{ .quit = q };
         return (try self.resized()) orelse .continued;
@@ -393,7 +396,7 @@ pub const Host = struct {
             },
             else => return err,
         };
-        self.repaintAll();
+        try self.repaintAll();
         if (try self.resized() != null) self.owed_resize = true;
     }
 
@@ -618,7 +621,7 @@ pub const Host = struct {
             // Continued after a stop the Host did not make (SIGSTOP), so the
             // terminal may have been used meanwhile.
             try posix.tcsetattr(self.options.input, .FLUSH, rawMode(self.saved));
-            self.repaintAll();
+            try self.repaintAll();
             return (try self.resized()) orelse .continued;
         }
         if (!pending.winch) return null;

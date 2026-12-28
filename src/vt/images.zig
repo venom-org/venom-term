@@ -6,6 +6,7 @@
 const std = @import("std");
 const c = @import("ghostty_c");
 const core = @import("core.zig");
+const placeholder = @import("placeholder.zig");
 const png = @import("png.zig");
 const scrollback = @import("scrollback.zig");
 const Impl = core.Impl;
@@ -35,8 +36,16 @@ pub const Placement = struct {
     height: u32,
     /// The part of the image to draw, in the image's own pixels.
     source: Source,
+    /// Set for placeholder cells that the program printed: which cells of the
+    /// image they are. Such an image comes as one placement for each run of
+    /// cells in a row, and the source and size of each are rounded. To draw
+    /// the runs so that they fit together, fit the whole image into `Part`.
+    part: ?Part = null,
 
     pub const Source = struct { x: u32, y: u32, width: u32, height: u32 };
+    /// The whole image, centred in `cols` by `rows` cells with its aspect
+    /// ratio kept; the placement's top left cell is the one at `row`, `col`.
+    pub const Part = struct { cols: u32, rows: u32, row: u16, col: u16 };
 };
 
 /// A stored image, uncompressed, row by row from the top left.
@@ -290,11 +299,116 @@ fn list(
     ));
     var out: std.ArrayList(Placement) = .empty;
     errdefer out.deinit(allocator);
+    var grids: ?Grids = null;
+    defer if (grids) |*g| g.deinit(allocator);
     while (c.ghostty_render_state_image_iterator_next(it)) {
-        try out.append(allocator, try placement(it));
+        var next = try placement(it);
+        var kind: c.GhosttyRenderStateKittyPlacementKind = 0;
+        try check(c.ghostty_render_state_image_get(
+            it,
+            c.GHOSTTY_RENDER_STATE_IMAGE_DATA_KITTY_KIND,
+            &kind,
+        ));
+        if (kind == c.GHOSTTY_RENDER_STATE_KITTY_PLACEMENT_KIND_VIRTUAL) {
+            var id: u32 = 0;
+            try check(c.ghostty_render_state_image_get(
+                it,
+                c.GHOSTTY_RENDER_STATE_IMAGE_DATA_KITTY_PLACEMENT_ID,
+                &id,
+            ));
+            if (grids == null) grids = try virtualGrids(p, allocator);
+            next.part = try partOf(p, next, grids.?.get(.{ .image = next.id, .placement = id }));
+        }
+        try out.append(allocator, next);
     }
     std.mem.sort(Placement, out.items, {}, drawnBefore);
     return out.toOwnedSlice(allocator);
+}
+
+/// The sizes programs gave their virtual placements, in cells; zero is unset.
+/// Placement 0 stands for the one that cells naming none show.
+const Grids = std.AutoHashMapUnmanaged(
+    struct { image: u32, placement: u32 },
+    VirtualGrid,
+);
+const VirtualGrid = struct { cols: u32, rows: u32, id: u32 };
+
+fn virtualGrids(p: *Impl, allocator: std.mem.Allocator) Error!Grids {
+    var grids: Grids = .empty;
+    errdefer grids.deinit(allocator);
+    var it: c.GhosttyKittyGraphicsPlacementIterator = null;
+    try check(c.ghostty_kitty_graphics_placement_iterator_new(&p.ca, &it));
+    defer c.ghostty_kitty_graphics_placement_iterator_free(it);
+    try check(c.ghostty_kitty_graphics_get(
+        try storage(p),
+        c.GHOSTTY_KITTY_GRAPHICS_DATA_PLACEMENT_ITERATOR,
+        @ptrCast(&it),
+    ));
+    while (c.ghostty_kitty_graphics_placement_next(it)) {
+        var virtual = false;
+        var image_id: u32 = 0;
+        var id: u32 = 0;
+        var cols: u32 = 0;
+        var rows: u32 = 0;
+        inline for (.{
+            .{ &virtual, c.GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IS_VIRTUAL },
+            .{ &image_id, c.GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_IMAGE_ID },
+            .{ &id, c.GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_PLACEMENT_ID },
+            .{ &cols, c.GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_COLUMNS },
+            .{ &rows, c.GHOSTTY_KITTY_GRAPHICS_PLACEMENT_DATA_ROWS },
+        }) |field| try check(c.ghostty_kitty_graphics_placement_get(it, field[1], field[0]));
+        if (!virtual) continue;
+        if (id != 0) try grids.put(
+            allocator,
+            .{ .image = image_id, .placement = id },
+            .{ .cols = cols, .rows = rows, .id = id },
+        );
+        const any = try grids.getOrPut(allocator, .{ .image = image_id, .placement = 0 });
+        if (!any.found_existing or preferred(id, any.value_ptr.id)) {
+            any.value_ptr.* = .{ .cols = cols, .rows = rows, .id = id };
+        }
+    }
+    return grids;
+}
+
+/// libghostty's choice among an image's virtual placements: the lowest id.
+/// Its API does not tell an id the program gave from one it made up, which it
+/// would take last; that matters only when an image has both.
+fn preferred(id: u32, over: u32) bool {
+    return id < over;
+}
+
+/// Which cells of the image the run `at` shows, from its first cell.
+fn partOf(p: *Impl, at: Placement, grid: ?VirtualGrid) Error!?Placement.Part {
+    const size = grid orelse return null;
+    const picture = (try image(p, at.id)) orelse return null;
+    if (p.cell.width == 0 or p.cell.height == 0) return null;
+    // The viewport is where the placement was read, scrolled back or not.
+    const point: c.GhosttyPoint = .{
+        .tag = c.GHOSTTY_POINT_TAG_VIEWPORT,
+        .value = .{ .coordinate = .{
+            .x = std.math.cast(u16, at.col) orelse return null,
+            .y = std.math.cast(u32, at.row) orelse return null,
+        } },
+    };
+    var ref: c.GhosttyGridRef = std.mem.zeroes(c.GhosttyGridRef);
+    try check(c.ghostty_terminal_grid_ref(p.terminal, point, &ref));
+    var cps: [16]u32 = undefined;
+    var count: usize = 0;
+    const got = c.ghostty_grid_ref_graphemes(&ref, &cps, cps.len, &count);
+    if (got == c.GHOSTTY_OUT_OF_SPACE) return null;
+    try check(got);
+    // A mark that is missing at the start of a run, or is none, means 0.
+    return .{
+        .cols = if (size.cols != 0) size.cols else divCeil(picture.width, p.cell.width),
+        .rows = if (size.rows != 0) size.rows else divCeil(picture.height, p.cell.height),
+        .row = if (count > 1) placeholder.index(cps[1]) orelse 0 else 0,
+        .col = if (count > 2) placeholder.index(cps[2]) orelse 0 else 0,
+    };
+}
+
+fn divCeil(a: u32, b: u32) u32 {
+    return std.math.divCeil(u32, a, b) catch unreachable;
 }
 
 fn drawnBefore(_: void, a: Placement, b: Placement) bool {
@@ -304,6 +418,7 @@ fn drawnBefore(_: void, a: Placement, b: Placement) bool {
 
 fn placement(it: c.GhosttyRenderStateImageIterator) Error!Placement {
     var out: Placement = undefined;
+    out.part = null;
     inline for (.{
         .{ &out.id, c.GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_ID },
         .{ &out.generation, c.GHOSTTY_RENDER_STATE_IMAGE_DATA_IMAGE_GENERATION },

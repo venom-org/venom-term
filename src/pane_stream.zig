@@ -159,6 +159,9 @@ pub const PaneStream = struct {
     writer: bool = false,
     /// The pane's authoritative size (READY/RESIZE/ATTACHED), not the viewport.
     pane_size: Size = .{ .cols = 1, .rows = 1 },
+    /// The pane's cell size as the server last said in RESIZE, whatever this
+    /// client's own `cell` is: it decides how many cells an image covers.
+    pane_cell: ?Vt.CellSize = null,
     snap: u32 = 0,
     decoder: ?Vt.Decoder = null,
     prefix: std.ArrayList(u8) = .empty,
@@ -602,6 +605,8 @@ pub const PaneStream = struct {
                     .cols = meta.cols,
                     .rows = meta.rows,
                     .image_bytes = self.image_bytes,
+                    // This format does not carry it.
+                    .cell = self.pane_cell orelse .{},
                 });
                 errdefer live.deinit();
                 try live.feed(self.prefix.items);
@@ -663,6 +668,8 @@ pub const PaneStream = struct {
         defer parsed.deinit();
         const v = parsed.value;
         const size = try parseSize(v);
+        const cell: ?Vt.CellSize = if (field(v, "cell")) |c| try parseCell(c) else null;
+        if (cell != null) self.pane_cell = cell;
         if (self.phase != .live or self.discarding) {
             self.pane_size = size;
             return;
@@ -674,6 +681,7 @@ pub const PaneStream = struct {
             if (!std.meta.eql(size, self.size)) try self.fallback();
             return;
         }
+        if (cell) |known| try self.vt.?.setCellSize(known);
         try self.vt.?.resize(size.cols, size.rows);
         self.pane_size = size;
         self.changed();
@@ -738,6 +746,12 @@ fn parseSize(v: Value) !Size {
     const rows = std.math.cast(u16, try req(v, "rows")) orelse return error.BadFrame;
     if (cols == 0 or rows == 0) return error.BadFrame;
     return .{ .cols = cols, .rows = rows };
+}
+fn parseCell(v: Value) !Vt.CellSize {
+    return .{
+        .width = std.math.cast(u16, try req(v, "width")) orelse return error.BadFrame,
+        .height = std.math.cast(u16, try req(v, "height")) orelse return error.BadFrame,
+    };
 }
 
 test {

@@ -167,7 +167,8 @@ screens; the oldest images go first. Zero, the default, turns the protocol off.
   absolute row `top` on, as many rows as the screen has, in drawing order. Pass
   `rows().active` for the live view, or an older row for a view scrolled back.
   A `Placement`'s `row` counts from `top` and is negative when the image starts
-  above it. Placeholder cells that a program prints count as placements too.
+  above it. Placeholder cells that a program prints count as placements too,
+  one for each run in a row, with `part` set: which cells of the image they are.
 - `image(id)` returns the size, format and pixels of one image, borrowed until
   the Vt changes. Its `generation` changes with its pixels and is unique in the
   process, so it can name a copy kept elsewhere.
@@ -442,6 +443,38 @@ keep `.default`, and the default `.default` leaves the terminal's own colours
 raw mode, alternate screen, capability negotiation, input buffering, resize
 events, and transport lifecycle.
 
+### Images on a surface
+
+`setImages(true)` lets a `VtView` draw its Vt's images. It is off at first:
+turn it on only for a terminal that has the Kitty graphics protocol with
+Unicode placeholders (kitty and Ghostty have them, WezTerm does not). The
+surface does not ask the terminal. With a depth below `truecolor` no image is
+drawn either, because a cell's colour says which image it shows. Then the text
+under the image shows.
+
+- The next `present` sends an image's pixels, once, and the cells it covers
+  become cells like any other: what is drawn over them hides the image there,
+  and a moved or scrolled view sends no pixels again.
+- `Cell.image` marks such a cell. Its text reads as a space. Restyling the
+  cell (`get`, change `style`, `put`) leaves the image as it is.
+- The image keeps its aspect ratio and is centred in its cells. An image over
+  297 cells wide or high is drawn smaller, to fit in that many.
+- Text shows over an image with a negative z-index; other images cover it.
+  Where images overlap, a cell shows the topmost one only.
+- An image out of view stays on the terminal, so it comes back without being
+  sent. `releaseImages(vts)` has the next present delete those that no Vt of
+  the list holds; call it after drawing. At most 256 MiB of pixels are on the
+  terminal at a time, and 4,096 images, where each crop counts as one: images out of
+  view make room, and one that still does not fit is not drawn.
+- `forgetImages()` says that the terminal may have lost its images, and
+  `deleteImages(writer)` deletes them before another program gets the
+  terminal. After either, draw every view again before `present`: the pixels
+  come from the Vt, and until then the cells are blank. `Host` calls these
+  itself around a suspend and a `run`. `deinit` deletes what was sent.
+- The surface picks the ids on the terminal, so images of two Vts never meet.
+  A placeholder that a program prints itself never reaches the terminal as
+  such; it shows the program's own image.
+
 ## Input: normalized events
 
 An `Input = .{}` parses caller-buffered bytes. `parse(bytes)` returns
@@ -646,6 +679,8 @@ was negotiated and picks the odd stream IDs.
   `RESIZE` (with its current size, and `colors: {}` once none are known); it
   needs no resync.
 - `image_bytes`: the image limit of the Vts it builds from snapshots.
+- `pane_cell`: the pane's cell size, from the server's `RESIZE`. The stream
+  gives it to the Vt, which needs it to place images.
 - `setCell(size)`: the host's cell size in pixels, sent as `ATTACH.cell`; null
   or a zero dimension is unknown. A writer sends a change with a `RESYNC`.
 - `requestResync(cause)`: asks for a fresh snapshot. The screen stays until the
