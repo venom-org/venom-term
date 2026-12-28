@@ -137,6 +137,8 @@ pub const PaneStream = struct {
     /// The host terminal's cell size in pixels, sent as `ATTACH.cell`.
     /// Set it with `setCell`.
     cell: ?Vt.CellSize = null,
+    /// The `cell` last sent in ATTACH or RESYNC.
+    reported_cell: ?Vt.CellSize = null,
     /// `Vt.Options.image_bytes` of the Vts built from snapshots, from the next
     /// snapshot on. Zero, the default, stores no images.
     image_bytes: u64 = 0,
@@ -265,6 +267,7 @@ pub const PaneStream = struct {
         });
         self.phase = .attaching;
         self.reported = self.size;
+        self.reported_cell = self.cell;
         self.reported_colors = self.colors;
         self.reported_images = self.images;
     }
@@ -317,12 +320,19 @@ pub const PaneStream = struct {
         if (self.mode == .raw and self.phase == .live and !std.meta.eql(self.size, self.pane_size)) try self.fallback();
     }
     /// Record the host's cell size; null or a zero dimension means unknown.
-    /// A writer that is live sends a change with a RESYNC.
+    /// A writer sends a change with a RESYNC: at once when it is live, and
+    /// after the READY it waits for otherwise.
     pub fn setCell(self: *PaneStream, cell: ?Vt.CellSize) !void {
         const known: ?Vt.CellSize = if (cell) |cs| (if (cs.width == 0 or cs.height == 0) null else cs) else null;
-        if (std.meta.eql(known, self.cell)) return;
         self.cell = known;
-        if (known != null and self.writer) try self.requestResync(.cell);
+        try self.reportCell();
+    }
+    /// Also after ATTACHED and READY: a change while the stream waited for them
+    /// was not sent.
+    fn reportCell(self: *PaneStream) !void {
+        if (!self.writer or self.cell == null or
+            std.meta.eql(self.cell, self.reported_cell)) return;
+        try self.requestResync(.cell);
     }
     /// Record the colours this client paints the pane in; null, or no member
     /// known, means none. A writer past the handshake sends a change in
@@ -386,6 +396,7 @@ pub const PaneStream = struct {
             .cell = self.cell,
             .images = self.imagesMember(),
         });
+        self.reported_cell = self.cell orelse self.reported_cell;
         self.reported_images = self.images;
         self.discarding = true;
         self.resyncs += 1;
@@ -470,9 +481,15 @@ pub const PaneStream = struct {
     pub fn handle(self: *PaneStream, kind: u16, payload: []const u8) !void {
         if (self.phase == .closed) return;
         switch (kind) {
-            Kind.attached => try self.onAttached(payload),
+            Kind.attached => {
+                try self.onAttached(payload);
+                try self.reportCell();
+            },
             Kind.snapshot => try self.onSnapshot(payload),
-            Kind.ready => try self.onReady(payload),
+            Kind.ready => {
+                try self.onReady(payload);
+                try self.reportCell();
+            },
             Kind.pty => try self.onPty(payload),
             Kind.scrollback => try self.onScrollback(payload),
             Kind.resize => try self.onResize(payload),

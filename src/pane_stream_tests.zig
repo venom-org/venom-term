@@ -264,6 +264,72 @@ test "ATTACH and RESYNC carry the host cell size" {
     try expectEqual(ps.ResyncCause.cell, c.last_resync.?);
 }
 
+test "a cell size that changes while a snapshot is awaited goes out after READY" {
+    var pane = try Pane.init(size.cols, size.rows);
+    defer pane.deinit();
+    // Awaited: a snapshot after ATTACH, one the client asked for, and one
+    // the server announced. A resumed stream awaits only ATTACHED.
+    for ([_]enum { attach, asked, announced, resumed }{
+        .attach, .asked, .announced, .resumed,
+    }) |awaited| {
+        errdefer std.debug.print("awaited {t}\n", .{awaited});
+        // The last size, and whether it differs from the one last sent.
+        for ([_]struct { u16, bool }{ .{ 12, true }, .{ 10, false } }) |case| {
+            var c = try PaneStream.init(a, "p0", 1, size, 0);
+            defer c.deinit();
+            try c.setCell(.{ .width = 9, .height = 18 });
+            if (awaited == .attach) try c.setCell(.{ .width = 10, .height = 20 });
+            try c.attach(null);
+            if (awaited != .attach) {
+                try pane.attached(&c, Vt.vt_format, true);
+                try pane.vtSnapshot(&c, 1);
+                try c.setCell(.{ .width = 10, .height = 20 });
+                try expect(c.discarding);
+            }
+            switch (awaited) {
+                .attach, .asked => {},
+                .announced => try sendResync(&c, 2),
+                .resumed => {
+                    try sendResync(&c, 2);
+                    try pane.vtSnapshot(&c, 2);
+                    try c.reattach(3);
+                },
+            }
+            clearOutbox(&c);
+
+            try c.setCell(.{ .width = 11, .height = 22 });
+            try c.setCell(.{ .width = case[0], .height = 2 * case[0] });
+            try expectEqual(0, c.outbox.items.len);
+            switch (awaited) {
+                .attach => {
+                    try pane.attached(&c, Vt.vt_format, true);
+                    try pane.vtSnapshot(&c, 1);
+                },
+                .asked => {
+                    try sendResync(&c, 2);
+                    try pane.vtSnapshot(&c, 2);
+                },
+                .announced => try pane.vtSnapshot(&c, 2),
+                .resumed => {
+                    const json = try std.fmt.allocPrint(
+                        a,
+                        "{{\"source\":\"venomx/s\",\"format\":\"vt\",\"input\":true," ++
+                            "\"resumed\":true,\"offset\":{d}}}",
+                        .{c.offset},
+                    );
+                    defer a.free(json);
+                    try c.handle(Kind.attached, json);
+                },
+            }
+            try expectEqual(@intFromBool(case[1]), c.outbox.items.len);
+            if (!case[1]) continue;
+            const out = c.outbox.items[0];
+            try expectEqual(Kind.resync, out.kind);
+            try expect(std.mem.find(u8, out.payload, "\"width\":12,\"height\":24") != null);
+        }
+    }
+}
+
 test "colours: ATTACH carries them, a change goes in RESIZE without a resync" {
     var pane = try Pane.init(80, 24);
     defer pane.deinit();
