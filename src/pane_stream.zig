@@ -140,6 +140,11 @@ pub const PaneStream = struct {
     /// `Vt.Options.image_bytes` of the Vts built from snapshots, from the next
     /// snapshot on. Zero, the default, stores no images.
     image_bytes: u64 = 0,
+    /// Whether the host terminal shows this pane's images, sent in `ATTACH`
+    /// and, when it changes, in `RESIZE`. Set it with `setImages`.
+    images: bool = false,
+    /// The `images` last sent in ATTACH, RESYNC or RESIZE.
+    reported_images: bool = false,
     /// The colours this client paints the pane in, sent in `ATTACH` and, when
     /// they change, in `RESIZE`. Set it with `setColors`.
     colors: ?Colors = null,
@@ -177,6 +182,9 @@ pub const PaneStream = struct {
     /// This snapshot left rows for SCROLLBACK to bring: never with history 0,
     /// none retained, or a raw or `vt` stream, which have no backfill to lose.
     history_wanted: bool = false,
+    /// The backfill of this snapshot stopped before every image's pixels were
+    /// known to have arrived. Never set without `image_bytes`.
+    images_lost: bool = false,
     /// This snapshot was taken on the alternate screen, which has no history
     /// (`top` is 0). The primary screen's rows were never sent, so leaving the
     /// alternate screen finds them lost, though no SCROLLBACK was ever due.
@@ -253,10 +261,12 @@ pub const PaneStream = struct {
             .@"resume" = @"resume",
             .cell = self.cell,
             .colors = self.colors,
+            .images = self.imagesMember(),
         });
         self.phase = .attaching;
         self.reported = self.size;
         self.reported_colors = self.colors;
+        self.reported_images = self.images;
     }
     /// Reconnect: reuse the emulator state and ask to resume on stream `id`.
     pub fn reattach(self: *PaneStream, id: u32) !void {
@@ -321,6 +331,16 @@ pub const PaneStream = struct {
         self.colors = if (colors) |c| (if (std.meta.eql(c, Colors{})) null else c) else null;
         try self.report();
     }
+    /// Record whether the host terminal shows images. A writer past the
+    /// handshake sends a change in `RESIZE`, with no resync.
+    pub fn setImages(self: *PaneStream, on: bool) !void {
+        self.images = on;
+        try self.report();
+    }
+    /// `images` where leaving it out means false or no change.
+    fn imagesMember(self: *const PaneStream) ?bool {
+        return if (self.images != self.reported_images or self.images) self.images else null;
+    }
     /// Stop passing through and render as an emulating client.
     pub fn fallback(self: *PaneStream) !void {
         self.mode = .emulate;
@@ -336,16 +356,19 @@ pub const PaneStream = struct {
     fn report(self: *PaneStream) !void {
         if (!self.writer or self.phase == .attaching or self.phase == .closed) return;
         const recolored = !std.meta.eql(self.colors, self.reported_colors);
-        if (std.meta.eql(self.size, self.reported) and !recolored) return;
+        const images_changed = self.images != self.reported_images;
+        if (std.meta.eql(self.size, self.reported) and !recolored and !images_changed) return;
         // Colours that are no longer known go as an empty object.
         const colors: ?Colors = if (recolored) self.colors orelse .{} else null;
         try self.queue(Kind.resize, .{
             .cols = self.size.cols,
             .rows = self.size.rows,
             .colors = colors,
+            .images = if (images_changed) @as(?bool, self.images) else null,
         });
         self.reported = self.size;
         self.reported_colors = self.colors;
+        self.reported_images = self.images;
     }
     /// Ask for a fresh snapshot. Discards PTY until the server's RESYNC.
     pub fn requestResync(self: *PaneStream, cause: ResyncCause) !void {
@@ -361,18 +384,28 @@ pub const PaneStream = struct {
             .history = self.history,
             .claim = claim,
             .cell = self.cell,
+            .images = self.imagesMember(),
         });
+        self.reported_images = self.images;
         self.discarding = true;
         self.resyncs += 1;
         self.last_resync = cause;
         if (cause == .backfill) self.recovering = true;
     }
     fn backfillLost(self: *const PaneStream) bool {
+        if (self.backfill != .aborted or self.phase != .live or self.discarding) return false;
         // A snapshot taken on the alternate screen has no history and would
         // replace the rows this client has. Leaving it starts a new epoch, so
         // recovery then waits out the settle time as usual.
-        return self.backfill == .aborted and self.history_wanted and self.phase == .live and
-            !self.discarding and self.vt.?.screen() == .primary;
+        const vt = self.vt orelse return false;
+        if (vt.screen() == .primary) return self.history_wanted or self.images_lost;
+        // Without such rows it can have its images back now.
+        return self.images_lost and (self.alt_snapshot or self.history == 0);
+    }
+    /// The backfill stopped early.
+    fn loseBackfill(self: *PaneStream) void {
+        self.images_lost = self.format == .ghostty and self.image_bytes > 0;
+        self.backfill = .aborted;
     }
     /// Once per transport turn: ask for history again after an aborted, stale
     /// or unresumed backfill, once nothing has
@@ -489,7 +522,8 @@ pub const PaneStream = struct {
             // Unfinished backfill is not resumed: nothing follows.
             if (self.backfill == .pending) {
                 if (self.vt) |vt| if (vt.historyPending()) vt.abandonHistory();
-                self.backfill = if (self.history_wanted) .aborted else .done;
+                self.loseBackfill();
+                if (!self.history_wanted and !self.images_lost) self.backfill = .done;
             }
         } else {
             self.phase = .snapshot;
@@ -574,6 +608,7 @@ pub const PaneStream = struct {
         if (self.vt) |*old| old.deinit();
         self.vt = fresh;
         self.recovering = false;
+        self.images_lost = false;
         self.offset = offset;
         self.pane_size = .{ .cols = meta.cols, .rows = meta.rows };
         self.discarding = false;
@@ -646,7 +681,7 @@ pub const PaneStream = struct {
                 // A local epoch change (resize) stops backfill here, too.
                 error.StaleRows => {
                     vt.abandonHistory();
-                    self.backfill = .aborted;
+                    self.loseBackfill();
                     self.changed();
                     return;
                 },
@@ -659,7 +694,9 @@ pub const PaneStream = struct {
             if (aborted or vt.historyPending()) vt.abandonHistory();
             // A LAST that ends an alternate-screen snapshot's backfill
             // brought no primary rows, so those are still lost.
-            self.backfill = if (aborted or self.alt_snapshot) .aborted else .done;
+            if (aborted) {
+                self.loseBackfill();
+            } else self.backfill = if (self.alt_snapshot) .aborted else .done;
             self.changed();
         }
     }

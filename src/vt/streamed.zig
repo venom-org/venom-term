@@ -36,6 +36,9 @@ pub const HistoryChunk = struct {
     rows: u32,
     /// The snapshot ends with this chunk.
     last: bool,
+    /// Only pixels of images on screen, which come before all history. Send
+    /// them even to a client that wants no history.
+    on_screen: bool = false,
 };
 
 /// A snapshot split for pane streaming. Owns its bytes; immutable
@@ -45,6 +48,9 @@ pub const SnapshotStream = struct {
     /// payload of the `SNAPSHOT` frames (split them however you like).
     prefix: []const u8,
     ready: Ready,
+    /// Pixels of images that are not on screen follow, with the history or
+    /// after it: more than rows is lost when the history is cut short.
+    later_images: bool,
     // Private.
     bytes: []u8,
     chunker: format.Chunker,
@@ -60,6 +66,7 @@ pub const SnapshotStream = struct {
             .end_row = chunk.end_row,
             .rows = chunk.rows,
             .last = chunk.last,
+            .on_screen = chunk.on_screen,
         };
     }
     pub fn deinit(self: *SnapshotStream, allocator: std.mem.Allocator) void {
@@ -184,6 +191,7 @@ pub fn streamSnapshot(vt: Vt, allocator: std.mem.Allocator) Error!SnapshotStream
             .cols = sz.cols,
             .rows = sz.rows,
         },
+        .later_images = lay.later_images,
         .bytes = bytes,
         .chunker = .{
             .bytes = bytes,

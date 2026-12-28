@@ -436,3 +436,35 @@ test "a streamed snapshot brings the pixels after the screen" {
         try expectPixels(dst, 3, 1, 2 * 3);
     }
 }
+
+test "a streamed snapshot keeps the images on screen apart from the history" {
+    var vt = try init(.{ .image_bytes = 1 << 20 });
+    defer vt.deinit();
+    // (fed before, on-screen chunks, later images). The images are small, so
+    // only the boundary keeps them out of a chunk of 1 MiB.
+    for ([_]struct { bytes: []const u8, on_screen: usize, later: bool }{
+        .{ .bytes = "text", .on_screen = 0, .later = false },
+        .{ .bytes = "\x1b_Ga=T,f=24,i=1,s=1,v=1,C=1;AAAA\x1b\\", .on_screen = 1, .later = false },
+        // Stored and not placed: the program may place it later.
+        .{ .bytes = "\x1b_Ga=t,f=24,i=2,s=1,v=1;AAAA\x1b\\", .on_screen = 1, .later = true },
+        // Into history, with the rows of image 1.
+        .{ .bytes = &@as([500]u8, @splat('\n')), .on_screen = 0, .later = true },
+        .{ .bytes = "\x1b[?1049h", .on_screen = 0, .later = true },
+        .{ .bytes = "\x1b_Ga=T,f=24,i=3,s=1,v=1,C=1;AAAA\x1b\\", .on_screen = 1, .later = true },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        try vt.feed(case.bytes);
+        var stream = try vt.streamSnapshot(a);
+        defer stream.deinit(a);
+        try testing.expectEqual(case.later, stream.later_images);
+        var on_screen: usize = 0;
+        var history = false;
+        while (try stream.nextHistory(1 << 20)) |chunk| {
+            if (chunk.on_screen) {
+                try testing.expect(!history and chunk.rows == 0 and !chunk.last);
+                on_screen += 1;
+            } else history = true;
+        }
+        try testing.expectEqual(case.on_screen, on_screen);
+    }
+}

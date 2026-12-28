@@ -149,6 +149,9 @@ pub const Layout = struct {
     prefix_rows: u64,
     /// Rows of the active screen's history pages after READY.
     history_rows: u64,
+    /// Image pixels come after the first history record. Those before it
+    /// belong to images on screen.
+    later_images: bool,
     /// TERMINAL and active SCREEN records, for fields the `vt` replay needs.
     terminal: Header,
     active_screen: Header,
@@ -165,6 +168,8 @@ pub fn layout(bytes: []const u8) Error!Layout {
     var prefix_rows: u64 = 0;
     var history_rows: u64 = 0;
     var prefix_end: ?usize = null;
+    var in_history = false;
+    var later_images = false;
     while (true) {
         const h = recordAt(bytes, at) orelse return error.InvalidSnapshot;
         at = h.end();
@@ -176,6 +181,7 @@ pub fn layout(bytes: []const u8) Error!Layout {
             .screen, .history => {
                 if (pages_left != 0) return error.InvalidSnapshot;
                 if ((h.tag == .screen) != (prefix_end == null)) return error.InvalidSnapshot;
+                if (h.tag == .history) in_history = true;
                 screen_key = try readU16(bytes, h, 0);
                 pages_left = if (h.tag == .screen) try readU16(bytes, h, 2) else try readU32(bytes, h, 2);
                 if (h.tag == .screen and screen_key == active_key) active_screen = h;
@@ -192,6 +198,9 @@ pub fn layout(bytes: []const u8) Error!Layout {
                 if (prefix_end != null or pages_left != 0) return error.InvalidSnapshot;
                 prefix_end = at;
             },
+            .kitty_image_payload => if (in_history) {
+                later_images = true;
+            },
             .finish => break,
             else => {},
         }
@@ -201,6 +210,7 @@ pub fn layout(bytes: []const u8) Error!Layout {
         .active_key = active_key orelse return error.InvalidSnapshot,
         .prefix_rows = prefix_rows,
         .history_rows = history_rows,
+        .later_images = later_images,
         .terminal = terminal orelse return error.InvalidSnapshot,
         .active_screen = active_screen orelse return error.InvalidSnapshot,
     };
@@ -215,10 +225,17 @@ pub const Chunker = struct {
     end_row: u64,
     done: bool = false,
 
-    pub const Chunk = struct { bytes: []const u8, end_row: u64, rows: u32, last: bool };
+    pub const Chunk = struct {
+        bytes: []const u8,
+        end_row: u64,
+        rows: u32,
+        last: bool,
+        on_screen: bool,
+    };
 
     /// The next chunk of at most `max_bytes` bytes, or of one record when a
-    /// single record is larger. A PAGE stays together with its placements.
+    /// single record is larger. A PAGE stays together with its placements,
+    /// and the pixels of images on screen never share a chunk with history.
     pub fn next(self: *Chunker, max_bytes: usize) Error!?Chunk {
         if (self.done) return null;
         const start = self.at;
@@ -228,6 +245,7 @@ pub const Chunker = struct {
             const h = recordAt(self.bytes, self.at) orelse return error.InvalidSnapshot;
             const taken = self.at > start;
             if (taken and h.tag != .kitty_image_page_placements and h.end() - start > max_bytes) break;
+            if (taken and h.tag == .history and self.screen_key == null) break;
             switch (h.tag) {
                 .history => self.screen_key = try readU16(self.bytes, h, 0),
                 .page => if (self.screen_key == self.active_key) {
@@ -250,6 +268,8 @@ pub const Chunker = struct {
             .end_row = end_row,
             .rows = @intCast(rows),
             .last = last,
+            // FINISH alone is no image.
+            .on_screen = self.screen_key == null and !last,
         };
     }
 };
