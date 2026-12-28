@@ -14,6 +14,7 @@ pub const pane_stream = @import("pane_stream");
 pub const Color = @import("types").Color;
 pub const Style = @import("types").Style;
 pub const Cell = @import("types").Cell;
+pub const CellImage = @import("types").CellImage;
 pub const Region = @import("types").Region;
 test {
     @import("std").testing.refAllDecls(@This());

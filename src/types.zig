@@ -21,6 +21,18 @@ pub const Cell = struct {
     width: u8 = 1,
     style: Style = .{},
     link: []const u8 = "",
+    /// Set by a view: the cell shows a part of an image, whatever its text
+    /// and style say. Keep it when restyling a cell.
+    image: ?CellImage = null,
+};
+/// Which part of which image on the host a cell shows.
+pub const CellImage = struct {
+    id: u32,
+    placement: u8,
+    row: u16,
+    col: u16,
+    /// Shows through the image where it is transparent.
+    bg: Color,
 };
 pub const Region = struct { x: u16 = 0, y: u16 = 0, width: u16, height: u16 };
 

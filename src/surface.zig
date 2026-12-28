@@ -1,7 +1,10 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 const types = @import("types");
+const Vt = @import("vt").Vt;
 const Mode = @import("theme.zig").Mode;
+const HostImages = @import("host_images.zig").HostImages;
+const placeholder = @import("placeholder.zig");
 const Cell = types.Cell;
 const Region = types.Region;
 const Style = types.Style;
@@ -20,6 +23,8 @@ pub const Surface = struct {
     defaults: Defaults = .{},
     /// What the terminal can show; see `setDepth`.
     depth: Mode = .truecolor,
+    /// What views have the host show; see `setImages`.
+    images: HostImages,
     pub const Cursor = struct { x: u16, y: u16, shape: types.CursorShape = .{} };
     /// `.default` leaves a colour to the terminal.
     pub const Defaults = struct { fg: types.Color = .default, bg: types.Color = .default };
@@ -34,10 +39,13 @@ pub const Surface = struct {
             .height = height,
             .cells = cells,
             .damage = .{ .width = width, .height = height },
+            .images = .{ .allocator = allocator },
         };
     }
     /// Releases memory and writes terminal restoration if present() was used.
     pub fn deinit(self: *Surface, writer: *std.Io.Writer) void {
+        self.images.deleteAll(writer) catch {};
+        self.images.deinit();
         if (self.backend) |ptr| {
             const vx: *vaxis.Vaxis = @ptrCast(@alignCast(ptr));
             vx.deinit(self.allocator, writer);
@@ -48,19 +56,31 @@ pub const Surface = struct {
     }
     pub fn get(self: *const Surface, x: u16, y: u16) ?Cell {
         if (x >= self.width or y >= self.height) return null;
-        return self.cells[@as(usize, y) * self.width + x];
+        var cell = self.cells[@as(usize, y) * self.width + x];
+        // Stored as what goes to the host.
+        if (cell.image != null) cell.text = " ";
+        return cell;
     }
     /// Copies text and link. Coordinates outside the surface are clipped.
     /// A width-2 cell must be followed by a width-0 continuation cell.
     /// Content never fails: text that is not valid UTF-8 or holds CR, LF or
     /// ESC becomes U+FFFD (keeping its width), a cell wider than 2 becomes
     /// U+FFFD of width 1, and a link holding a control character is dropped.
+    /// An image placeholder becomes a space: only a view may show an image.
     /// `given` may borrow from this surface: restyling a cell read with `get`
     /// and putting it back keeps its text and link.
     pub fn put(self: *Surface, x: u16, y: u16, given: Cell) !void {
         if (x >= self.width or y >= self.height) return;
         var cell = given;
-        if (cell.width > 2) {
+        var buf: [placeholder.max_len]u8 = undefined;
+        if (cell.image) |image| {
+            cell.text = if (image.row < placeholder.max and image.col < placeholder.max)
+                placeholder.text(&buf, image.row, image.col)
+            else
+                " ";
+            cell.width = 1;
+            cell.link = "";
+        } else if (cell.width > 2) {
             warnOnce(.cell_width, cell.text);
             cell.text = replacement;
             cell.width = 1;
@@ -71,6 +91,8 @@ pub const Surface = struct {
             // Cell text is written to the terminal as is.
             warnOnce(.cell_control, cell.text);
             cell.text = replacement;
+        } else if (placeholder.isIn(cell.text)) {
+            cell.text = " ";
         }
         // A link is written to the terminal inside an OSC 8 sequence.
         for (cell.link) |c| if (c < 0x20 or c == 0x7f) {
@@ -81,13 +103,20 @@ pub const Surface = struct {
         const i = @as(usize, y) * self.width + x;
         const old = self.cells[i];
         if (old.width == cell.width and std.meta.eql(old.style, cell.style) and
+            std.meta.eql(old.image, cell.image) and
             std.mem.eql(u8, old.text, cell.text) and std.mem.eql(u8, old.link, cell.link)) return;
         const owned = try self.allocator.dupe(u8, cell.text);
         errdefer self.allocator.free(owned);
         const link = try self.allocator.dupe(u8, cell.link);
         self.allocator.free(old.text);
         self.allocator.free(old.link);
-        self.cells[i] = .{ .text = owned, .width = cell.width, .style = cell.style, .link = link };
+        self.cells[i] = .{
+            .text = owned,
+            .width = cell.width,
+            .style = cell.style,
+            .link = link,
+            .image = cell.image,
+        };
         self.mark(.{ .x = x, .y = y, .width = 1, .height = 1 });
     }
     pub fn setCursor(self: *Surface, cursor: ?Cursor) void {
@@ -113,6 +142,39 @@ pub const Surface = struct {
         if (self.depth == depth) return;
         self.depth = depth;
         self.damage = .{ .width = self.width, .height = self.height };
+    }
+    /// Whether views draw images, off at first. Turn it on only for a
+    /// terminal that has the Kitty graphics protocol with Unicode
+    /// placeholders. It shows none at a depth below `truecolor` either,
+    /// because a cell's colour says which image it is.
+    pub fn setImages(self: *Surface, on: bool) !void {
+        if (self.images.on == on) return;
+        self.images.on = on;
+        try self.forgetImages();
+    }
+    /// The terminal may have lost the images it was sent. Draw every view
+    /// again after this: that sends them again.
+    pub fn forgetImages(self: *Surface) !void {
+        try self.images.forget();
+        self.damage = .{ .width = self.width, .height = self.height };
+    }
+    /// Deletes the images from the terminal, for when another program gets
+    /// it. As after `forgetImages`, drawing the views sends them again.
+    pub fn deleteImages(self: *Surface, writer: *std.Io.Writer) !void {
+        self.damage = .{ .width = self.width, .height = self.height };
+        try self.images.deleteAll(writer);
+    }
+    /// Has the next present delete the images from the terminal that none of
+    /// `vts` holds. An image out of view otherwise stays there, so that it
+    /// need not be sent again, until the space is needed. Pass every Vt whose
+    /// view may come back.
+    pub fn releaseImages(self: *Surface, vts: []const Vt) !void {
+        try self.images.release(vts);
+    }
+    /// For a view: changes when what it drew of images is void. Null while
+    /// no image can be drawn.
+    pub fn imageEpoch(self: *const Surface) ?u64 {
+        return if (self.images.on and self.depth == .truecolor) self.images.epoch else null;
     }
     fn mark(self: *Surface, r: Region) void {
         if (self.damage) |d| {
@@ -146,6 +208,7 @@ pub const Surface = struct {
         next.cursor_moved = true;
         next.defaults = self.defaults;
         next.depth = self.depth;
+        next.images = self.images;
         self.* = next;
     }
     /// Writes one line, grapheme-aware, clipping complete glyphs at the region edge.
@@ -199,7 +262,7 @@ pub const Surface = struct {
         env: *std.process.Environ.Map,
         writer: *std.Io.Writer,
     ) !void {
-        if (self.damage == null and !self.cursor_moved) return;
+        if (self.damage == null and !self.cursor_moved and !self.images.pending()) return;
         const vx: *vaxis.Vaxis = if (self.backend) |ptr| @ptrCast(@alignCast(ptr)) else blk: {
             const ptr = try self.allocator.create(vaxis.Vaxis);
             errdefer self.allocator.destroy(ptr);
@@ -230,7 +293,8 @@ pub const Surface = struct {
         }
         for (d.y..@min(@as(u32, d.y) + d.height, self.height)) |y| {
             for (d.x..@min(@as(u32, d.x) + d.width, self.width)) |x| {
-                const cell = self.cells[y * self.width + x];
+                const stored = self.cells[y * self.width + x];
+                const cell = if (stored.image != null) self.imageCell(stored) else stored;
                 win.writeCell(@intCast(x), @intCast(y), .{
                     .char = .{
                         .grapheme = if (cell.text.len == 0) " " else cell.text,
@@ -257,12 +321,42 @@ pub const Surface = struct {
                 });
             }
         }
-        vx.render(writer) catch |err| {
+        self.render(vx, writer) catch |err| {
             vx.queueRefresh();
+            // Every cell, or one out of the damage would name an image that
+            // is gone.
+            self.forgetImages() catch {};
             return err;
         };
         self.damage = null;
         self.cursor_moved = false;
+    }
+    fn render(self: *Surface, vx: *vaxis.Vaxis, writer: *std.Io.Writer) !void {
+        self.images.beginFrame();
+        if (self.images.by_id.count() != 0) for (self.cells) |cell| {
+            if (cell.image) |image| self.images.mark(image.id, image.placement);
+        };
+        try self.images.beforeCells(writer);
+        try vx.render(writer);
+        try self.images.afterCells(writer);
+    }
+    /// The cell as the host needs it: the image in its text and colours. A
+    /// space when the host does not have the image.
+    fn imageCell(self: *const Surface, cell: Cell) Cell {
+        const image = cell.image.?;
+        const id = image.id;
+        if (self.imageEpoch() == null or !self.images.has(id)) return .{
+            .text = " ",
+            .style = .{ .bg = image.bg },
+        };
+        return .{
+            .text = cell.text,
+            .style = .{
+                .fg = .{ .rgb = .{ @truncate(id >> 16), @truncate(id >> 8), @truncate(id) } },
+                .bg = image.bg,
+                .ul = .{ .index = image.placement },
+            },
+        };
     }
     fn freeCells(allocator: std.mem.Allocator, cells: []Cell) void {
         for (cells) |cell| {
@@ -327,7 +421,6 @@ test "surface owns strings and clips damage" {
     try std.testing.expectEqualStrings("a", surface.get(1, 1).?.text);
 }
 test "writer output replays Unicode styles and damage through headless VT" {
-    const Vt = @import("vt").Vt;
     const a = std.testing.allocator;
     var env: std.process.Environ.Map = .init(a);
     defer env.deinit();
@@ -369,7 +462,6 @@ test "writer output replays Unicode styles and damage through headless VT" {
     try surface.present(std.testing.io, &env, &out.writer);
 }
 test "the cursor shape reaches the host once per change, and a hidden cursor gets the host's default" {
-    const Vt = @import("vt").Vt;
     const a = std.testing.allocator;
     var env: std.process.Environ.Map = .init(a);
     defer env.deinit();
@@ -404,7 +496,6 @@ test "the cursor shape reaches the host once per change, and a hidden cursor get
     try std.testing.expect(std.mem.indexOf(u8, out.written()[before..], " q") == null);
 }
 test "default colours present on default-coloured cells only, and leave the cells alone" {
-    const Vt = @import("vt").Vt;
     const a = std.testing.allocator;
     var env: std.process.Environ.Map = .init(a);
     defer env.deinit();
@@ -490,7 +581,6 @@ test "failed presentation retains damage and redraws on retry" {
     try std.testing.expect(out.written().len > before);
 }
 test "a surface downsamples RGB for the depth it presents to" {
-    const Vt = @import("vt").Vt;
     const a = std.testing.allocator;
     var env: std.process.Environ.Map = .init(a);
     defer env.deinit();

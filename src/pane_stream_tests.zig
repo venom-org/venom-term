@@ -1283,3 +1283,34 @@ test "image_bytes reaches the Vt of either snapshot format" {
         try expectEqual(3, (try c.vt.?.image(7)).?.pixels.len);
     }
 }
+
+test "RESIZE carries the pane's cell size, on its own too and for a later vt snapshot" {
+    var pane = try Pane.init(size.cols, size.rows);
+    defer pane.deinit();
+    var c = try PaneStream.init(a, "p0", 1, size, 0);
+    defer c.deinit();
+    try c.attach(null);
+    try pane.attached(&c, Vt.vt_format, true);
+    try pane.vtSnapshot(&c, 1);
+    try expectEqual(Vt.CellSize{}, c.vt.?.cellSize());
+    const epoch = c.vt.?.rows().epoch;
+    const cell: Vt.CellSize = .{ .width = 10, .height = 20 };
+    const same =
+        \\{"offset":0,"cols":40,"rows":4,"cell":{"width":10,"height":20}}
+    ;
+    try c.handle(Kind.resize, same);
+    try expectEqual(cell, c.vt.?.cellSize());
+    try expectEqual(epoch, c.vt.?.rows().epoch);
+    // A frame without it changes nothing.
+    try pane.resize(50, 4, &c);
+    try expectEqual(cell, c.vt.?.cellSize());
+
+    try c.requestResync(.gap);
+    try c.handle(Kind.resync, "{\"snap\":2}");
+    try pane.vtSnapshot(&c, 2);
+    try expectEqual(cell, c.vt.?.cellSize());
+    try std.testing.expectError(error.BadFrame, c.handle(
+        Kind.resize,
+        "{\"offset\":0,\"cols\":40,\"rows\":4,\"cell\":{\"width\":10}}",
+    ));
+}
