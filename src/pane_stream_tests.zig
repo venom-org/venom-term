@@ -1390,3 +1390,24 @@ test "backfill recovery: lost images are asked for once, on either screen, with 
         try expectEqual(1, c.resyncs);
     }
 }
+
+test "backfill recovery: images of the primary screen are asked for after the alternate one, without history too" {
+    var pane = try Pane.init(size.cols, size.rows);
+    defer pane.deinit();
+    try pane.vt.setImageLimit(1024);
+    try pane.vt.setCellSize(.{ .width = 10, .height = 20 });
+    try pane.writeUnseen("\x1b_Ga=T,f=24,i=7,s=1,v=1;AAAA\x1b\\\x1b[?1049h");
+    var c = try PaneStream.init(a, "p0", 1, size, 0);
+    defer c.deinit();
+    c.image_bytes = 1024;
+    var s = try liveGhostty(&pane, &c);
+    defer s.deinit(a);
+    try sendScrollback(&c, 1, last, "");
+    try c.recoverBackfill(0);
+    try c.recoverBackfill(10_000);
+    try expectEqual(0, c.resyncs);
+    try pane.write("\x1b[?1049l", &.{&c});
+    try c.recoverBackfill(20_000);
+    try c.recoverBackfill(20_000 + ps.backfill_settle_ms);
+    try expectEqual(1, c.resyncs);
+}

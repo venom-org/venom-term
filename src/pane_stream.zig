@@ -617,8 +617,9 @@ pub const PaneStream = struct {
         const want = if (self.format == .ghostty) @min(self.history, meta.top -| meta.oldest) else 0;
         self.history_floor = meta.top - want;
         self.history_epoch = fresh.rows().epoch;
-        self.alt_snapshot = self.format == .ghostty and self.history > 0 and
-            fresh.screen() == .alternate;
+        // The primary screen's images are not sent either.
+        self.alt_snapshot = self.format == .ghostty and
+            (self.history > 0 or self.image_bytes > 0) and fresh.screen() == .alternate;
         self.history_wanted = want > 0 or self.alt_snapshot;
         self.backfill = .pending;
         self.changed();

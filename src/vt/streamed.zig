@@ -257,6 +257,8 @@ pub const History = struct {
         allocator.destroy(self);
     }
     fn compact(self: *History, upto: usize) void {
+        // A large record arrives in many pieces: don't copy it for each.
+        if (upto == 0) return;
         const keep = self.buf.items[upto..];
         std.mem.copyForwards(u8, self.buf.items[0..keep.len], keep);
         self.buf.items.len = keep.len;
