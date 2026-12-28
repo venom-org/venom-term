@@ -233,11 +233,23 @@ pub fn generation(p: *Impl) Error!u64 {
 }
 
 /// The placements in the screen's rows from `above` rows over the active
-/// area on, as many rows as the screen has. The caller frees them.
-pub fn placements(p: *Impl, allocator: std.mem.Allocator, above: u64) Error![]Placement {
+/// area on, as many rows as the screen has; or from `below` rows under its
+/// first. One of the two is zero. The caller frees them.
+pub fn placements(
+    p: *Impl,
+    allocator: std.mem.Allocator,
+    above: u64,
+    below: u64,
+) Error![]Placement {
+    std.debug.assert(above == 0 or below == 0);
     // Before the viewport moves: it folds the damage the live view needs.
     try p.syncChanges();
     if (try storageEmpty(p)) return allocator.alloc(Placement, 0);
+    if (below > 0) {
+        const live = try list(p, allocator, p.render);
+        defer allocator.free(live);
+        return from(allocator, live, below);
+    }
     if (above == 0) return list(p, allocator, p.render);
 
     // libghostty positions images in its viewport only. Nothing else here
@@ -257,6 +269,21 @@ pub fn placements(p: *Impl, allocator: std.mem.Allocator, above: u64) Error![]Pl
     // are none left for the rows both show: the sync above took them.
     try check(c.ghostty_render_state_update(state, p.terminal));
     return list(p, allocator, state);
+}
+
+/// The placements that reach row `first` of the view they are in, with their
+/// rows counted from there.
+fn from(allocator: std.mem.Allocator, live: []const Placement, first: u64) Error![]Placement {
+    var out: std.ArrayList(Placement) = .empty;
+    errdefer out.deinit(allocator);
+    for (live) |at| {
+        if (@as(i64, at.row) + at.rows <= first) continue;
+        var moved = at;
+        // `first` is above the image's last row, so the difference fits.
+        moved.row -= @intCast(first);
+        try out.append(allocator, moved);
+    }
+    return out.toOwnedSlice(allocator);
 }
 
 fn scroll(p: *Impl, behavior: c.GhosttyTerminalScrollViewport) Error!void {

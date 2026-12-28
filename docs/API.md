@@ -165,7 +165,8 @@ screens; the oldest images go first. Zero, the default, turns the protocol off.
   starts no epoch.
 - `imagePlacements(allocator, epoch, top)` returns the images in the rows from
   absolute row `top` on, as many rows as the screen has, in drawing order. Pass
-  `rows().active` for the live view, or an older row for a view scrolled back.
+  `rows().active` for the live view, an older row for a view scrolled back, or
+  a later one for a view that shows only the lower part of the live view.
   A `Placement`'s `row` counts from `top` and is negative when the image starts
   above it. Placeholder cells that a program prints count as placements too,
   one for each run in a row, with `part` set: which cells of the image they are.
