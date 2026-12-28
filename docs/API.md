@@ -246,9 +246,15 @@ moves on.
   come first and never share a chunk with history: send them whatever history
   the client asked for. `later_images` on the stream says that pixels of other
   images follow, so a stream cut short loses more than rows.
-- To honour `ATTACH.history`, stop calling `nextHistory` once `end_row`
-  reaches the limit and send `LAST`. If the epoch changes mid-backfill, stop
-  and send `LAST|ABORTED`.
+- To honour `ATTACH.history`, call `limitHistory(allocator, max_rows,
+  max_page_bytes)` before `nextHistory`, also for 0 rows. The stream then stops
+  at the first page that would pass the limit, or that is too large to send,
+  and ends with the pixels that the client still needs: of images on any row
+  sent, and of images on no row, which a program may place later. Images only on
+  rows left out are left out. Don't stop calling `nextHistory` early instead:
+  pixels can come long after the rows that show them. The `last` chunk may be
+  empty.
+- If the epoch changes mid-backfill, stop and send `LAST|ABORTED`.
 
 **Decode (emulating client).**
 
@@ -274,9 +280,10 @@ so the final page of a chunk is applied when the next chunk arrives. After
 the `last` chunk every row is applied, `rows()` equals the server's at
 snapshot time (plus live output), and `historyPending()` is false. After an
 epoch change, such as a resize, `feedHistory` returns `StaleRows` and stops.
-`abandonHistory()` stops on `ABORTED` or on a `LAST` that came early. In both
-cases the rows already restored stay. `Vt.deinit` frees any pending
-decoder.
+In that case the rows already restored stay. On `LAST` call
+`finishHistory()`: when the sender stopped before the snapshot's end, it applies
+the final page and returns its rows. `abandonHistory()` stops on `ABORTED`.
+`Vt.deinit` frees any pending decoder.
 
 **`vt` replay (raw clients, pin mismatch).** `vt.vtSnapshot(allocator,
 .{ .history = n })` returns an owning `VtReplay` `{bytes, unfinished,

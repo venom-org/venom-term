@@ -469,6 +469,136 @@ test "a streamed snapshot keeps the images on screen apart from the history" {
     }
 }
 
+/// A copy of `src` made from a snapshot with at most `max_rows` of history,
+/// and the rows its history was labelled with.
+fn limited(src: Vt, max_rows: u64, max_page_bytes: usize) !struct { vt: Vt, rows: u64 } {
+    var stream = try src.streamSnapshot(a);
+    defer stream.deinit(a);
+    try stream.limitHistory(a, max_rows, max_page_bytes);
+    var decoder = try Vt.Decoder.init(a, .{ .image_bytes = 1 << 20 });
+    var dst = dst: {
+        errdefer decoder.deinit();
+        try decoder.feedPrefix(stream.prefix);
+        break :dst try decoder.ready(stream.ready);
+    };
+    errdefer dst.deinit();
+    var labelled: u64 = 0;
+    var added: u64 = 0;
+    var last = false;
+    while (try stream.nextHistory(2048)) |chunk| {
+        try testing.expect(!last);
+        last = chunk.last;
+        labelled += chunk.rows;
+        added += try dst.feedHistory(chunk.bytes);
+    }
+    try testing.expect(last);
+    added += try dst.finishHistory();
+    try testing.expect(!dst.historyPending());
+    try testing.expectEqual(labelled, added);
+    return .{ .vt = dst, .rows = labelled };
+}
+
+/// Every image `src` shows on the rows `dst` has, `dst` shows as well.
+fn expectSameImages(src: Vt, dst: Vt) !void {
+    const r = dst.rows();
+    try testing.expectEqual(src.rows().end, r.end);
+    var top = r.oldest;
+    while (top <= r.active) : (top += 1) {
+        const want = try src.imagePlacements(a, src.rows().epoch, top);
+        defer a.free(want);
+        const got = try dst.imagePlacements(a, r.epoch, top);
+        defer a.free(got);
+        // Each Vt numbers its changes itself.
+        for ([_][]Vt.ImagePlacement{ want, got }) |list| for (list) |*x| {
+            x.generation = 0;
+        };
+        try testing.expectEqualDeep(want, got);
+    }
+}
+
+test "a snapshot with less history shows the images of every row it has" {
+    var vt = try init(.{ .scrollback_lines = 5000 });
+    defer vt.deinit();
+    const first = 100;
+    const images = 120;
+    // Placed on every tenth image's row, so on old and new rows.
+    try send(vt, "a=t,f=24,i=1,", 4, 4, 1);
+    // An animation: its frames stand before the placements.
+    try send(vt, "a=t,f=24,i=2,", 1, 1, 2);
+    try vt.feed("\x1b_Ga=f,f=24,i=2,s=1,v=1,z=50;AAAA\x1b\\");
+    for (0..images) |i| {
+        var buf: [96]u8 = undefined;
+        const placed = try std.fmt.bufPrint(&buf, "a=T,f=24,C=1,q=2,p=7,i={d},", .{first + i});
+        try send(vt, placed, 30, 20, 9);
+        // Another image, beside this one.
+        if (i % 7 == 0) {
+            const beside = first + images + i;
+            try send(vt, try std.fmt.bufPrint(&buf, "a=t,f=24,q=2,i={d},", .{beside}), 2, 2, 8);
+            try vt.feed(try std.fmt.bufPrint(
+                &buf,
+                "\x1b_Ga=p,q=2,i={d},p=1,P={d},Q=7,H=5\x1b\\",
+                .{ beside, first + i },
+            ));
+        }
+        if (i % 10 == 0) try vt.feed("\x1b_Ga=p,C=1,q=2,i=1\x1b\\\x1b_Ga=p,C=1,q=2,i=2\x1b\\");
+        for (0..30) |_| try vt.feed("\r\nline");
+    }
+    // Placed nowhere: the program may place it later.
+    try send(vt, "a=t,f=24,i=3,", 3, 3, 3);
+
+    const r = vt.rows();
+    const all = r.active - r.oldest;
+    var before: u64 = 0;
+    var kinds: usize = 0;
+    var max_rows: u64 = 0;
+    while (max_rows <= all) : (max_rows += 150) {
+        errdefer std.debug.print("at most {d} rows\n", .{max_rows});
+        const copy = try limited(vt, max_rows, 1 << 20);
+        var dst = copy.vt;
+        defer dst.deinit();
+        try testing.expect(copy.rows <= max_rows and copy.rows >= before);
+        if (copy.rows > before) kinds += 1;
+        before = copy.rows;
+        try expectSameImages(vt, dst);
+        try expectPixels(dst, 3, 3, 3 * 3 * 3);
+        // The oldest image comes only with the oldest rows.
+        const complete = dst.rows().oldest == r.oldest;
+        try testing.expectEqual(complete, try dst.image(first) != null);
+        // The copy goes on as the pane does.
+        try dst.feed("\x1b_Ga=p,C=1,q=2,i=3\x1b\\");
+        const shown = try live(dst);
+        defer a.free(shown);
+        try testing.expect(shown.len > 0);
+    }
+    try testing.expect(kinds > 2);
+
+    // A page too large to send ends the history as well.
+    const copy = try limited(vt, all, 100);
+    var dst = copy.vt;
+    defer dst.deinit();
+    try testing.expectEqual(0, copy.rows);
+    try expectSameImages(vt, dst);
+}
+
+test "a snapshot of the alternate screen brings what the primary screen shows, not its history" {
+    var vt = try init(.{ .scrollback_lines = 5000 });
+    defer vt.deinit();
+    try send(vt, "a=T,f=24,i=1,", 4, 4, 1);
+    for (0..4000) |_| try vt.feed("\r\nline");
+    try send(vt, "a=T,f=24,i=2,C=1,", 4, 4, 2);
+    try vt.feed("\x1b[?1049h");
+    try send(vt, "a=T,f=24,i=1,C=1,", 5, 5, 3);
+    const copy = try limited(vt, 5000, 1 << 20);
+    var dst = copy.vt;
+    defer dst.deinit();
+    try testing.expectEqual(0, copy.rows);
+    try expectPixels(dst, 1, 3, 5 * 5 * 3);
+    for ([_]Vt{ vt, dst }) |x| try x.feed("\x1b[?1049l");
+    // An ID names an image on one screen: this one was on rows left out.
+    try testing.expectEqual(null, try dst.image(1));
+    try expectPixels(dst, 2, 2, 4 * 4 * 3);
+}
+
 test "a streamed snapshot waits for the end of a sequence too long to keep" {
     var vt = try Vt.init(a, .{ .cols = 40, .rows = 4, .continuation_bytes = 64 });
     defer vt.deinit();

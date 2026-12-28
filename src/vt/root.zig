@@ -217,6 +217,7 @@ pub const Vt = struct {
     pub const Decoder = streamed.Decoder;
     pub const streamSnapshot = streamed.streamSnapshot;
     pub const feedHistory = streamed.feedHistory;
+    pub const finishHistory = streamed.finishHistory;
 
     // The pane-stream `vt` snapshot (replay.zig).
     pub const VtReplay = replay.VtReplay;
@@ -563,8 +564,8 @@ pub const Vt = struct {
     pub fn historyPending(self: Vt) bool {
         return self.state().history != null;
     }
-    /// Stops receiving history (for example on `SCROLLBACK` with ABORTED,
-    /// or a LAST chunk that ended early). Rows already applied stay.
+    /// Stops receiving history (for example on `SCROLLBACK` with ABORTED).
+    /// Rows already applied stay.
     pub fn abandonHistory(self: Vt) void {
         self.state().endHistory();
     }

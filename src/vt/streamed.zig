@@ -54,11 +54,34 @@ pub const SnapshotStream = struct {
     // Private.
     bytes: []u8,
     chunker: format.Chunker,
+    /// What `limitHistory` left to send after the rows.
+    runs: []const format.Run = &.{},
+
+    /// Limits what `nextHistory` returns to about `max_rows` rows, in whole
+    /// pages, for a client that wants less than all of it. The history also
+    /// ends before a page of more than `max_page_bytes` bytes, which a sender
+    /// may have no room for. The primary screen's history is left out while
+    /// the alternate screen is active.
+    ///
+    /// Images are no part of the limit. The pixels of those on any row that is
+    /// sent still come, and of those on no row, which a program may place
+    /// later. Only images that are nowhere but on rows left out are left out.
+    ///
+    /// Call it at most once, before `nextHistory`, with the allocator that
+    /// `deinit` gets.
+    pub fn limitHistory(
+        self: *SnapshotStream,
+        allocator: std.mem.Allocator,
+        max_rows: u64,
+        max_page_bytes: usize,
+    ) Error!void {
+        self.runs = try self.chunker.limit(allocator, max_rows, max_page_bytes);
+    }
 
     /// The next history chunk of at most `max_bytes` bytes (a single
     /// record larger than that is returned alone), or null when done.
     /// Every stream ends with a chunk whose `last` is true; it may have
-    /// zero rows.
+    /// zero rows, and no bytes after `limitHistory`.
     pub fn nextHistory(self: *SnapshotStream, max_bytes: usize) Error!?HistoryChunk {
         const chunk = (try self.chunker.next(max_bytes)) orelse return null;
         return .{
@@ -70,6 +93,7 @@ pub const SnapshotStream = struct {
         };
     }
     pub fn deinit(self: *SnapshotStream, allocator: std.mem.Allocator) void {
+        allocator.free(self.runs);
         allocator.free(self.bytes);
         self.* = undefined;
     }
@@ -201,6 +225,8 @@ pub fn streamSnapshot(vt: Vt, allocator: std.mem.Allocator) Error!SnapshotStream
         .chunker = .{
             .bytes = bytes,
             .at = lay.prefix_end,
+            .end = lay.end,
+            .history_start = lay.history_start,
             .active_key = lay.active_key,
             .end_row = top,
         },
@@ -212,7 +238,8 @@ pub fn streamSnapshot(vt: Vt, allocator: std.mem.Allocator) Error!SnapshotStream
 /// top; `rows().oldest` moves down by that amount. A page whose record
 /// ends a chunk is applied once the next chunk (or FINISH) arrives,
 /// because ghostty must see the following record header first; after the
-/// `last` chunk every row is applied. Call between `feed()`/`resize()`.
+/// `last` chunk every row is applied, unless the sender stopped early: call
+/// `finishHistory` then. Call between `feed()`/`resize()`.
 /// After an epoch change (resize, clear, reset, screen switch) the rest
 /// of the history no longer fits: returns `StaleRows` and stops.
 pub fn feedHistory(vt: Vt, bytes: []const u8) Error!u64 {
@@ -223,22 +250,42 @@ pub fn feedHistory(vt: Vt, bytes: []const u8) Error!u64 {
     try h.buf.appendSlice(p.allocator, bytes);
     var applied: u64 = 0;
     while (format.nextStep(h.buf.items[h.step_pos..])) |n| {
-        const before = p.get(usize, c.GHOSTTY_TERMINAL_DATA_TOTAL_ROWS);
-        const result = c.ghostty_snapshot_decoder_next(h.decoder);
-        if (result == c.GHOSTTY_NO_VALUE) {
+        applied += (try step(p, h)) orelse {
             p.endHistory();
             return applied;
-        }
-        try check(result);
+        };
         h.step_pos += n;
-        const added = p.get(usize, c.GHOSTTY_TERMINAL_DATA_TOTAL_ROWS) - before;
-        if (added > p.oldest) return error.InvalidSnapshot;
-        p.oldest -= added;
-        applied += added;
     }
     h.compact(@min(h.step_pos, h.read_pos));
     return applied;
 }
+
+/// Ends the history after the sender's last chunk, also when it stopped before
+/// the snapshot's end: applies the page that `feedHistory` still holds back,
+/// and returns its rows. After an epoch change that page no longer fits.
+pub fn finishHistory(vt: Vt) Error!u64 {
+    const p = Impl.of(vt.impl);
+    const h = p.history orelse return 0;
+    defer p.endHistory();
+    if (h.epoch != p.epoch or !format.holdsPage(h.buf.items[h.step_pos..])) return 0;
+    // ghostty applies the page before it finds that nothing follows, and
+    // says so only on the step after this one.
+    return (try step(p, h)) orelse 0;
+}
+
+/// Runs one decoder step and returns the rows it added to the active screen,
+/// or null after FINISH.
+fn step(p: *Impl, h: *History) Error!?u64 {
+    const before = p.get(usize, c.GHOSTTY_TERMINAL_DATA_TOTAL_ROWS);
+    const result = c.ghostty_snapshot_decoder_next(h.decoder);
+    if (result == c.GHOSTTY_NO_VALUE) return null;
+    try check(result);
+    const added = p.get(usize, c.GHOSTTY_TERMINAL_DATA_TOTAL_ROWS) - before;
+    if (added > p.oldest) return error.InvalidSnapshot;
+    p.oldest -= added;
+    return added;
+}
+
 /// Receive state of a streamed snapshot, from the first prefix byte until
 /// FINISH, an error, or abandonment.
 pub const History = struct {

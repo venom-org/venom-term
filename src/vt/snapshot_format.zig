@@ -142,6 +142,11 @@ pub fn readyEnd(bytes: []const u8) Error!?usize {
 pub const Layout = struct {
     /// Offset just past READY: the `SNAPSHOT` prefix is `bytes[0..prefix_end]`.
     prefix_end: usize,
+    /// Offset of the first history record. Only pixels of images on screen
+    /// come between READY and this.
+    history_start: usize,
+    /// Offset just past FINISH.
+    end: usize,
     /// Screen key (0 primary, 1 alternate) of the active screen.
     active_key: u16,
     /// Rows of the active screen carried before READY (active area plus any
@@ -149,8 +154,7 @@ pub const Layout = struct {
     prefix_rows: u64,
     /// Rows of the active screen's history pages after READY.
     history_rows: u64,
-    /// Image pixels come after the first history record. Those before it
-    /// belong to images on screen.
+    /// Image pixels come after `history_start`.
     later_images: bool,
     /// TERMINAL and active SCREEN records, for fields the `vt` replay needs.
     terminal: Header,
@@ -168,7 +172,7 @@ pub fn layout(bytes: []const u8) Error!Layout {
     var prefix_rows: u64 = 0;
     var history_rows: u64 = 0;
     var prefix_end: ?usize = null;
-    var in_history = false;
+    var history_start: ?usize = null;
     var later_images = false;
     while (true) {
         const h = recordAt(bytes, at) orelse return error.InvalidSnapshot;
@@ -181,7 +185,7 @@ pub fn layout(bytes: []const u8) Error!Layout {
             .screen, .history => {
                 if (pages_left != 0) return error.InvalidSnapshot;
                 if ((h.tag == .screen) != (prefix_end == null)) return error.InvalidSnapshot;
-                if (h.tag == .history) in_history = true;
+                if (h.tag == .history and history_start == null) history_start = h.start;
                 screen_key = try readU16(bytes, h, 0);
                 pages_left = if (h.tag == .screen) try readU16(bytes, h, 2) else try readU32(bytes, h, 2);
                 if (h.tag == .screen and screen_key == active_key) active_screen = h;
@@ -198,7 +202,7 @@ pub fn layout(bytes: []const u8) Error!Layout {
                 if (prefix_end != null or pages_left != 0) return error.InvalidSnapshot;
                 prefix_end = at;
             },
-            .kitty_image_payload => if (in_history) {
+            .kitty_image_payload => if (history_start != null) {
                 later_images = true;
             },
             .finish => break,
@@ -207,6 +211,8 @@ pub fn layout(bytes: []const u8) Error!Layout {
     }
     return .{
         .prefix_end = prefix_end orelse return error.InvalidSnapshot,
+        .history_start = history_start orelse return error.InvalidSnapshot,
+        .end = at,
         .active_key = active_key orelse return error.InvalidSnapshot,
         .prefix_rows = prefix_rows,
         .history_rows = history_rows,
@@ -216,10 +222,80 @@ pub fn layout(bytes: []const u8) Error!Layout {
     };
 }
 
+/// Adds the image of every placement in a storage or page placements record.
+fn putPlacedImages(
+    set: *ImageSet,
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+    h: Header,
+) (Error || std.mem.Allocator.Error)!void {
+    var reader: std.Io.Reader = .fixed(bytes[h.payloadStart()..h.end()]);
+    return readPlacedImages(set, allocator, &reader, h.tag) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.EndOfStream, error.ReadFailed, error.InvalidSnapshot => error.InvalidSnapshot,
+    };
+}
+
+fn readPlacedImages(
+    set: *ImageSet,
+    allocator: std.mem.Allocator,
+    r: *std.Io.Reader,
+    tag: Tag,
+) (Error || std.mem.Allocator.Error || std.Io.Reader.Error)!void {
+    const screen = try r.takeInt(u16, .little);
+    var count: u32 = undefined;
+    if (tag == .kitty_image_storage) {
+        // The next image and placement IDs.
+        try r.discardAll(8);
+        const images = try r.takeInt(u32, .little);
+        count = try r.takeInt(u32, .little);
+        // Whether a transmission is in progress; it comes last.
+        try r.discardAll(1);
+        for (0..images) |_| {
+            // ID, number, width, height, format, flags, length.
+            try r.discardAll(4 * 4 + 2 + 8);
+            if (try r.takeByte() == 0) continue;
+            // An animation: its state and four numbers, then its frames,
+            // each a gap and a length.
+            try r.discardAll(1 + 4 * 4);
+            const frames = try r.takeInt(u32, .little);
+            try r.discardAll64(@as(u64, frames) * 12);
+        }
+    } else count = try r.takeInt(u32, .little);
+    const placement_key_len = 9;
+    for (0..count) |_| {
+        const id = try r.takeInt(u32, .little);
+        try r.discardAll(placement_key_len - 4);
+        try set.put(allocator, .{ .screen = screen, .id = id }, {});
+        try r.discardAll(switch (try r.takeByte()) {
+            // On a cell: page (known in a page's own record), row, column.
+            0 => if (tag == .kitty_image_storage) 6 else 4,
+            // Drawn by placeholder characters.
+            1 => 0,
+            // Beside another placement.
+            2 => placement_key_len + 8,
+            else => return error.InvalidSnapshot,
+        });
+        // Offsets, source rectangle, size and layer.
+        try r.discardAll(9 * 4);
+    }
+}
+
+const Image = struct { screen: u16, id: u32 };
+const ImageSet = std.AutoHashMapUnmanaged(Image, void);
+
+/// Whole records that follow each other: `bytes[start..end]`.
+pub const Run = struct { start: usize, end: usize };
+
 /// Splits the history part of a complete snapshot into record-aligned chunks.
 pub const Chunker = struct {
     bytes: []const u8,
     at: usize,
+    /// End of the run of records that `at` is in.
+    end: usize,
+    /// The runs to send after this one, when `limit` left records out.
+    later: []const Run = &.{},
+    history_start: usize,
     active_key: u16,
     screen_key: ?u16 = null,
     end_row: u64,
@@ -233,6 +309,74 @@ pub const Chunker = struct {
         on_screen: bool,
     };
 
+    /// Ends the history before the first page of the active screen that
+    /// would make it more than `max_rows` rows, or that is larger than
+    /// `max_page_bytes` with its placements. Pages of another screen are left
+    /// out. Pixels stay, except those of images placed only on pages left
+    /// out. Call it before `next`. The caller frees the result, which `next`
+    /// uses.
+    pub fn limit(
+        self: *Chunker,
+        allocator: std.mem.Allocator,
+        max_rows: u64,
+        max_page_bytes: usize,
+    ) (Error || std.mem.Allocator.Error)![]const Run {
+        std.debug.assert(self.later.len == 0 and !self.done);
+        var sent: ImageSet = .empty;
+        defer sent.deinit(allocator);
+        var left_out: ImageSet = .empty;
+        defer left_out.deinit(allocator);
+        var runs: std.ArrayList(Run) = .empty;
+        defer runs.deinit(allocator);
+        var cut: ?usize = null;
+        var rows: u64 = 0;
+        var history: ?Header = null;
+        var at: usize = envelope_len;
+        while (at < self.end) {
+            const h = recordAt(self.bytes, at) orelse return error.InvalidSnapshot;
+            at = h.end();
+            switch (h.tag) {
+                .history => history = h,
+                .page => if (history) |sequence| {
+                    if (cut != null) continue;
+                    rows += try pageRows(self.bytes, h);
+                    const key = try readU16(self.bytes, sequence, 0);
+                    if (key == self.active_key and rows <= max_rows and
+                        self.pageEnd(h) - h.start <= max_page_bytes) continue;
+                    // A sequence that would lose all its pages goes whole.
+                    cut = if (sequence.end() == h.start) sequence.start else h.start;
+                },
+                .kitty_image_storage, .kitty_image_page_placements => try putPlacedImages(
+                    if (cut == null) &sent else &left_out,
+                    allocator,
+                    self.bytes,
+                    h,
+                ),
+                .kitty_image_payload => if (cut != null) {
+                    const image: Image = .{
+                        .screen = try readU16(self.bytes, h, 0),
+                        .id = try readU32(self.bytes, h, 2),
+                    };
+                    if (left_out.contains(image) and !sent.contains(image)) continue;
+                    if (runs.items.len > 0 and runs.items[runs.items.len - 1].end == h.start) {
+                        runs.items[runs.items.len - 1].end = at;
+                    } else try runs.append(allocator, .{ .start = h.start, .end = at });
+                },
+                else => {},
+            }
+        }
+        const later = try runs.toOwnedSlice(allocator);
+        if (cut) |end| self.end = end;
+        self.later = later;
+        return later;
+    }
+
+    /// End of a PAGE with its placements.
+    fn pageEnd(self: *const Chunker, page: Header) usize {
+        const following = recordAt(self.bytes, page.end()) orelse return page.end();
+        return if (following.tag == .kitty_image_page_placements) following.end() else page.end();
+    }
+
     /// The next chunk of at most `max_bytes` bytes, or of one record when a
     /// single record is larger. A PAGE stays together with its placements,
     /// and the pixels of images on screen never share a chunk with history.
@@ -240,12 +384,11 @@ pub const Chunker = struct {
         if (self.done) return null;
         const start = self.at;
         var rows: u64 = 0;
-        var last = false;
-        while (true) {
+        while (self.at < self.end) {
             const h = recordAt(self.bytes, self.at) orelse return error.InvalidSnapshot;
             const taken = self.at > start;
             if (taken and h.tag != .kitty_image_page_placements and h.end() - start > max_bytes) break;
-            if (taken and h.tag == .history and self.screen_key == null) break;
+            if (taken and h.start == self.history_start) break;
             switch (h.tag) {
                 .history => self.screen_key = try readU16(self.bytes, h, 0),
                 .page => if (self.screen_key == self.active_key) {
@@ -254,22 +397,25 @@ pub const Chunker = struct {
                 else => {},
             }
             self.at = h.end();
-            if (h.tag == .finish) {
-                last = true;
-                break;
-            }
         }
-        self.done = last;
+        const chunk = self.bytes[start..self.at];
+        const on_screen = chunk.len > 0 and self.at <= self.history_start;
+        if (self.at == self.end) {
+            if (self.later.len > 0) {
+                self.at = self.later[0].start;
+                self.end = self.later[0].end;
+                self.later = self.later[1..];
+            } else self.done = true;
+        }
         const end_row = self.end_row;
         if (rows > end_row or rows > std.math.maxInt(u32)) return error.InvalidSnapshot;
         self.end_row -= rows;
         return .{
-            .bytes = self.bytes[start..self.at],
+            .bytes = chunk,
             .end_row = end_row,
             .rows = @intCast(rows),
-            .last = last,
-            // FINISH alone is no image.
-            .on_screen = self.screen_key == null and !last,
+            .last = self.done,
+            .on_screen = on_screen,
         };
     }
 };
@@ -297,6 +443,16 @@ pub fn nextStep(bytes: []const u8) ?usize {
         }
     }
     return null;
+}
+
+/// Whether `bytes`, from the start of a decoder step, end with a whole PAGE
+/// that `nextStep` holds back for the record after it.
+pub fn holdsPage(bytes: []const u8) bool {
+    var at: usize = 0;
+    while (recordAt(bytes, at)) |h| : (at = h.end()) {
+        if (h.tag == .page) return h.end() == bytes.len;
+    }
+    return false;
 }
 
 test "headers need complete bytes" {

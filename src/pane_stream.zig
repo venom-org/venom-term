@@ -692,7 +692,7 @@ pub const PaneStream = struct {
         }
         if (flags & wire.last != 0) {
             const aborted = flags & wire.aborted != 0;
-            if (aborted or vt.historyPending()) vt.abandonHistory();
+            if (aborted) vt.abandonHistory() else _ = try vt.finishHistory();
             // A LAST that ends an alternate-screen snapshot's backfill
             // brought no primary rows, so those are still lost.
             if (aborted) {
