@@ -399,6 +399,26 @@ test "snapshot: history is limited to what ATTACH asked for" {
     try expect(!c.vt.?.historyPending());
 }
 
+test "snapshot: the last page before an early LAST is applied" {
+    var pane = try Pane.init(size.cols, size.rows);
+    defer pane.deinit();
+    try pane.fill(5000);
+    var c = try PaneStream.init(a, "p0", 1, size, 1500);
+    defer c.deinit();
+    var s = try liveGhostty(&pane, &c);
+    defer s.deinit(a);
+    try s.limitHistory(a, 1500, 1 << 20);
+    var oldest = s.ready.top;
+    while (try s.nextHistory(4096)) |chunk| {
+        try sendScrollback(&c, 1, if (chunk.last) last else 0, chunk.bytes);
+        oldest -= chunk.rows;
+    }
+    try expect(oldest < s.ready.top and oldest > s.ready.oldest);
+    try expectEqual(oldest, c.vt.?.rows().oldest);
+    try expectEqual(ps.Backfill.done, c.backfill);
+    try expect(!c.vt.?.historyPending());
+}
+
 test "snapshot: a vt snapshot paints and its single empty LAST finishes backfill" {
     var pane = try Pane.init(size.cols, size.rows);
     defer pane.deinit();
