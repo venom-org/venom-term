@@ -25,6 +25,8 @@ pub const Cell = types.Cell;
 pub const Style = types.Style;
 pub const Color = types.Color;
 pub const Error = core.Error;
+/// The cells that show an image with the Kitty graphics protocol.
+pub const placeholder = @import("placeholder.zig");
 const pin: []const u8 = build_options.ghostty_commit[0..12];
 comptime {
     // The header must be the libghostty-vt release pinned in build.zig.zon.
@@ -779,6 +781,7 @@ test {
     _ = streamed;
     _ = format;
     _ = images;
+    _ = placeholder;
     _ = @import("images_tests.zig");
     _ = @import("tests.zig");
     _ = @import("feed_tests.zig");

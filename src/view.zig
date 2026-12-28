@@ -6,7 +6,7 @@ const Cell = @import("types").Cell;
 const CellImage = @import("types").CellImage;
 const Color = @import("types").Color;
 const HostImages = @import("host_images.zig").HostImages;
-const placeholder = @import("placeholder.zig");
+const placeholder = @import("vt").placeholder;
 /// A viewport belongs to one client. Drawing never scrolls the shared Vt.
 pub const VtView = struct {
     top: ?u64 = null,
@@ -73,7 +73,8 @@ pub const VtView = struct {
             top + y,
             @intCast(y),
         );
-        if (self.top == null) self.last = .{
+        // A refused image may get room later, and then needs all its rows.
+        if (self.top == null and !layer.refused) self.last = .{
             .vt = vt.impl,
             .region = region,
             .epoch = bounds.epoch,
@@ -114,7 +115,7 @@ pub const VtView = struct {
                 @intCast(y),
             );
         }
-        self.last.?.generation = changed.generation;
+        if (layer.refused) self.last = null else self.last.?.generation = changed.generation;
     }
     fn clipped(surface: *const Surface, region: Region) struct { width: u32, height: u32 } {
         return .{
@@ -144,7 +145,7 @@ pub const VtView = struct {
             const dx: u16 = @intCast(@as(u32, region.x) + x);
             const image = layer.at(@intCast(x), y);
             if (row >= bounds.end or x >= vt.size().cols) {
-                try surface.put(dx, dy, if (image) |i| i.cell(.default) else .{});
+                try surface.put(dx, dy, .{});
                 continue;
             }
             var owned: ?[]const u8 = null;
@@ -186,6 +187,8 @@ const ImageLayer = struct {
     width: usize = 0,
     /// By row and column; empty when the region has no image.
     cells: []const ?Part = &.{},
+    /// The host had no room for an image in view.
+    refused: bool = false,
 
     const Part = struct {
         /// Of a placement; replaced by the host's ids once one is in view.
@@ -216,7 +219,12 @@ const ImageLayer = struct {
         const placements = try vt.imagePlacements(a, epoch, top);
         defer a.free(placements);
         if (placements.len == 0) return .{};
-        const clip = VtView.clipped(surface, region);
+        // Not past the pane's own grid, which may be smaller than the region.
+        const shown_region = VtView.clipped(surface, region);
+        const clip: struct { width: u32, height: u32 } = .{
+            .width = @min(shown_region.width, vt.size().cols),
+            .height = @intCast(@min(shown_region.height, vt.rows().end -| top)),
+        };
         const width: usize = clip.width;
         const cells = try a.alloc(?Part, width * clip.height);
         errdefer a.free(cells);
@@ -228,14 +236,15 @@ const ImageLayer = struct {
             for (rows.from..rows.to) |y| for (cols.from..cols.to) |x| {
                 cells[y * width + x] = .{
                     .index = index,
-                    .row = @intCast(@as(i64, @intCast(y)) - p.row),
-                    .col = @intCast(@as(i64, @intCast(x)) - p.col),
+                    .row = @intCast(@as(i64, @intCast(y)) - p.row + if (p.part) |of| of.row else 0),
+                    .col = @intCast(@as(i64, @intCast(x)) - p.col + if (p.part) |of| of.col else 0),
                     .below = p.z < 0,
                 };
             };
         }
 
         // Only now, so that an image wholly under others is not sent.
+        const refused = surface.images.refused;
         const shown = try a.alloc(?(?HostImages.Shown), placements.len);
         defer a.free(shown);
         @memset(shown, null);
@@ -254,13 +263,18 @@ const ImageLayer = struct {
             part.id = on_host.id;
             part.placement = on_host.placement;
         }
-        return .{ .width = width, .cells = cells };
+        return .{
+            .width = width,
+            .cells = cells,
+            .refused = surface.images.refused != refused,
+        };
     }
     fn deinit(self: *ImageLayer, a: std.mem.Allocator) void {
         a.free(self.cells);
     }
     fn at(self: *const ImageLayer, x: u16, y: u16) ?Part {
-        return if (self.cells.len == 0) null else self.cells[@as(usize, y) * self.width + x];
+        const i = @as(usize, y) * self.width + x;
+        return if (x >= self.width or i >= self.cells.len) null else self.cells[i];
     }
     /// An image is there in place of the text.
     fn covers(self: *const ImageLayer, x: u16, y: u16) bool {

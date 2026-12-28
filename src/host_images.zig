@@ -4,7 +4,7 @@
 //! not kept: after `forget` a view has to `show` its images again.
 const std = @import("std");
 const Vt = @import("vt").Vt;
-const placeholder = @import("placeholder.zig");
+const placeholder = @import("vt").placeholder;
 
 const Allocator = std.mem.Allocator;
 const Source = Vt.ImagePlacement.Source;
@@ -12,6 +12,9 @@ const Source = Vt.ImagePlacement.Source;
 /// The most bytes of pixels on the host at a time. kitty and Ghostty keep
 /// about 320 MiB and then delete images themselves, visible ones too.
 pub const max_bytes = 256 * 1024 * 1024;
+/// The most images on the host at a time. Each crop of an image is one there,
+/// and a small one hardly counts in bytes.
+pub const max_count = 4096;
 /// The largest side a terminal takes.
 const max_side = 10_000;
 /// Raw bytes in one command: 4096 of base64, the protocol's limit.
@@ -31,6 +34,8 @@ pub const HostImages = struct {
     bytes: usize = 0,
     /// Goes on for the Surface's life, so an old cell never names a new image.
     last_id: u32 = first_id,
+    /// Counts the images refused for want of room, which a view may get later.
+    refused: u64 = 0,
     /// Counts presents.
     frame: u64 = 2,
 
@@ -89,16 +94,20 @@ pub const HostImages = struct {
         entry.origin = origin;
         entry.used = self.frame;
         entry.released = false;
-        const cols: u16 = @intCast(@min(p.cols, placeholder.max));
-        const rows: u16 = @intCast(@min(p.rows, placeholder.max));
+        const cols: u16 = @intCast(@min(if (p.part) |part| part.cols else p.cols, placeholder.max));
+        const rows: u16 = @intCast(@min(if (p.part) |part| part.rows else p.rows, placeholder.max));
         const placement = try self.grid(entry, cols, rows) orelse return null;
         return .{ .id = id, .placement = placement };
     }
 
     fn add(self: *HostImages, key: Key, origin: Origin, image: Vt.Image) !?u32 {
         const a = self.allocator;
-        const size = key.cut.bytes(image.format);
-        if (!try self.makeRoom(size)) return null;
+        // Terminals keep RGB as RGBA.
+        const size = @as(usize, key.cut.width) * key.cut.height * 4;
+        if (!try self.makeRoom(size)) {
+            self.refused += 1;
+            return null;
+        }
         try self.by_id.ensureUnusedCapacity(a, 1);
         try self.by_key.ensureUnusedCapacity(a, 1);
         const id = self.nextId();
@@ -149,11 +158,11 @@ pub const HostImages = struct {
         return used + 1 >= self.frame;
     }
 
-    /// Deletes images out of view, the oldest first, until `size` more bytes
-    /// fit.
+    /// Deletes images out of view, the oldest first, until one more of `size`
+    /// bytes fits.
     fn makeRoom(self: *HostImages, size: usize) !bool {
         if (size > max_bytes) return false;
-        while (self.bytes + size > max_bytes) {
+        while (self.bytes + size > max_bytes or self.by_id.count() >= max_count) {
             var oldest: ?usize = null;
             for (self.by_id.values(), 0..) |e, i| {
                 if (self.inUse(e.used)) continue;
@@ -313,6 +322,12 @@ const Cut = struct {
     top: u32 = 0,
 
     fn of(p: Vt.ImagePlacement, image: Vt.Image, cell: Vt.CellSize) ?Cut {
+        // The host fits the whole image as the pane does.
+        if (p.part != null) return .{
+            .source = .{ .x = 0, .y = 0, .width = image.width, .height = image.height },
+            .width = image.width,
+            .height = image.height,
+        };
         const x = @min(p.source.x, image.width);
         const y = @min(p.source.y, image.height);
         const width = @min(p.source.width, image.width - x);

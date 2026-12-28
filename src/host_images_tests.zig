@@ -386,7 +386,7 @@ test "images out of view make room, and one that cannot fit is not drawn" {
     _ = try b.frame();
     const old = b.surface.get(2, 1).?.image.?.id;
     // As if other images filled the host.
-    const filler = host_images.max_bytes - 20 * 20 * 3;
+    const filler = host_images.max_bytes - 20 * 20 * 4;
     b.surface.images.bytes += filler;
     try send(b.pane, "i=2,C=1,z=1,", 20, 20, 8);
     _ = try b.frame();
@@ -396,8 +396,10 @@ test "images out of view make room, and one that cannot fit is not drawn" {
         b.surface.damage = .{ .width = 1, .height = 1 };
         _ = try b.present();
     }
-    try b.view.draw(b.pane, &b.surface, b.region);
-    try testing.expectEqual(1, count(try b.present(), delete));
+    // A changed row is enough for the refused image to come whole.
+    try b.pane.feed("\x1b[6;1Hx");
+    try testing.expectEqual(1, count(try b.frame(), delete));
+    try b.expectShown(2, 2, 1);
     try testing.expectEqual(null, try b.host.image(old));
     try testing.expectEqual(8, (try b.hostImage(2, 1)).pixels[0]);
     b.surface.images.bytes -= filler;
@@ -415,4 +417,90 @@ test "after a failed present no cell names an image that is gone" {
     try testing.expectEqual(0, count(try b.present(), "\u{10EEEE}"));
     try testing.expectEqual(1, count(try b.frame(), upload));
     try b.expectShown(8, 2, 1);
+}
+
+/// Prints `rows` by `cols` placeholder cells of image `id`, from `row` and
+/// `col` of the image on; only the first of a line has marks when `brief`.
+fn printPlaceholders(vt: Vt, id: u8, row: u16, col: u16, rows: u16, cols: u16, brief: bool) !void {
+    const placeholder = @import("vt").placeholder;
+    var buf: [64]u8 = undefined;
+    try vt.feed(try std.fmt.bufPrint(&buf, "\x1b[H\x1b[38;5;{d}m", .{id}));
+    for (0..rows) |y| {
+        for (0..cols) |x| {
+            var text: [placeholder.max_len]u8 = undefined;
+            const all = placeholder.text(&text, @intCast(row + y), @intCast(col + x));
+            try vt.feed(if (brief and x > 0) "\u{10EEEE}" else all);
+        }
+        try vt.feed("\r\n");
+    }
+}
+
+test "an image a program shows with its own placeholders is one whole image on the host" {
+    // Sizes whose rows round to different source heights and widths.
+    for ([_][2]usize{ .{ 100, 50 }, .{ 53, 51 }, .{ 30, 90 } }) |size| {
+        for ([_]bool{ false, true }) |brief| {
+            const b = try Bench.init();
+            defer b.deinit();
+            try send(b.pane, "i=5,U=1,c=10,r=5,", size[0], size[1], 7);
+            try printPlaceholders(b.pane, 5, 0, 0, 5, 10, brief);
+            try testing.expectEqual(1, count(try b.frame(), upload));
+
+            const pr = b.pane.rows();
+            const want = try b.pane.imagePlacements(a, pr.epoch, pr.active);
+            defer a.free(want);
+            const hr = b.host.rows();
+            const got = try b.host.imagePlacements(a, hr.epoch, hr.active);
+            defer a.free(got);
+            try testing.expect(want.len > 1);
+            try testing.expectEqual(want.len, got.len);
+            for (want, got) |w, g| {
+                try testing.expectEqual(w.row + 1, g.row);
+                try testing.expectEqual(w.col + 2, g.col);
+                inline for (.{ "cols", "rows", "x_offset", "y_offset", "width", "height", "source" }) |f| {
+                    try testing.expectEqual(@field(w, f), @field(g, f));
+                }
+            }
+        }
+    }
+}
+
+test "placeholders may show a part of an image, at the size of the placement they name" {
+    const b = try Bench.init();
+    defer b.deinit();
+    try send(b.pane, "i=5,U=1,p=2,c=10,r=5,", 100, 100, 7);
+    try b.pane.feed("\x1b_Ga=p,U=1,i=5,p=3,c=4,r=2,q=2\x1b\\\x1b[58;5;3m");
+    try printPlaceholders(b.pane, 5, 1, 2, 1, 2, true);
+    const out = try b.frame();
+    try testing.expectEqual(1, count(out, ",c=4,r=2\x1b"));
+    const image = b.surface.get(3, 1).?.image.?;
+    try testing.expectEqual([2]u16{ 1, 3 }, [2]u16{ image.row, image.col });
+}
+
+test "an image is cut at the edge of a pane smaller than its region" {
+    const b = try Bench.init();
+    defer b.deinit();
+    b.region = .{ .width = 18, .height = 8 };
+    try b.pane.feed("\x1b[5;9H");
+    try send(b.pane, "i=1,C=1,", 40, 80, 7);
+    _ = try b.frame();
+    try b.expectShown(2 * 2, 8, 4);
+}
+
+test "a program that keeps changing its crops cannot fill the host with images" {
+    const b = try Bench.init();
+    defer b.deinit();
+    try send(b.pane, "i=1,C=1,", 100, 100, 7);
+    var buf: [128]u8 = undefined;
+    for (0..100) |i| {
+        try b.pane.feed("\x1b_Ga=d,d=a,q=2\x1b\\");
+        for (0..60) |j| try b.pane.feed(try std.fmt.bufPrint(
+            &buf,
+            "\x1b[{d};{d}H\x1b_Ga=p,q=2,C=1,i=1,x={d},y={d},w=1,h=1,c=1,r=1\x1b\\",
+            .{ j / 10 + 1, j % 10 + 1, i, j },
+        ));
+        _ = try b.frame();
+        try b.surface.releaseImages(&.{b.pane});
+    }
+    try testing.expectEqual(host_images.max_count, b.surface.images.by_id.count());
+    try b.expectShown(60, 2, 1);
 }

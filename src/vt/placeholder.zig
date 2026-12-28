@@ -25,6 +25,16 @@ pub fn isIn(bytes: []const u8) bool {
     return bytes.len >= base.len and std.mem.indexOf(u8, bytes, base) != null;
 }
 
+/// The number a mark stands for, or null when `cp` is none.
+pub fn index(cp: u32) ?u16 {
+    const i = std.sort.binarySearch(u21, &marks, cp, struct {
+        fn compare(want: u32, mark: u21) std.math.Order {
+            return std.math.order(want, mark);
+        }
+    }.compare) orelse return null;
+    return @intCast(i);
+}
+
 /// The protocol's rowcolumn-diacritics.txt: the mark at an index means that
 /// number.
 const marks = [_]u21{
@@ -80,6 +90,8 @@ test "a placeholder names its row and column" {
         "\u{10EEEE}\u{1D244}\u{1D244}",
         text(&buf, max - 1, max - 1),
     );
+    for (marks, 0..) |mark, i| try std.testing.expectEqual(i, index(mark).?);
+    try std.testing.expectEqual(null, index('a'));
     try std.testing.expect(isIn("a\u{10EEEE}"));
     try std.testing.expect(!isIn("\u{10EEEF}"));
 }

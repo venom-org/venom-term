@@ -167,7 +167,8 @@ screens; the oldest images go first. Zero, the default, turns the protocol off.
   absolute row `top` on, as many rows as the screen has, in drawing order. Pass
   `rows().active` for the live view, or an older row for a view scrolled back.
   A `Placement`'s `row` counts from `top` and is negative when the image starts
-  above it. Placeholder cells that a program prints count as placements too.
+  above it. Placeholder cells that a program prints count as placements too,
+  one for each run in a row, with `part` set: which cells of the image they are.
 - `image(id)` returns the size, format and pixels of one image, borrowed until
   the Vt changes. Its `generation` changes with its pixels and is unique in the
   process, so it can name a copy kept elsewhere.
@@ -463,8 +464,8 @@ under the image shows.
 - An image out of view stays on the terminal, so it comes back without being
   sent. `releaseImages(vts)` has the next present delete those that no Vt of
   the list holds; call it after drawing. At most 256 MiB of pixels are on the
-  terminal at a time: images out of view make room, and one that still does
-  not fit is not drawn.
+  terminal at a time, and 4,096 images, where each crop counts as one: images out of
+  view make room, and one that still does not fit is not drawn.
 - `forgetImages()` says that the terminal may have lost its images, and
   `deleteImages(writer)` deletes them before another program gets the
   terminal. After either, draw every view again before `present`: the pixels
