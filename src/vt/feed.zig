@@ -183,6 +183,7 @@ const Feed = struct {
             // In steps, so that `boundCount` runs between them.
             const left = f.bytes[f.at..];
             const rest = left[0..@min(left.len, images.count_interval)];
+            const alternate = p.onAlternate();
             const result = c.ghostty_terminal_vt_write_until(
                 p.terminal,
                 rest.ptr,
@@ -193,7 +194,7 @@ const Feed = struct {
             if (result != c.GHOSTTY_NO_VALUE) try check(result);
             f.at += stop.consumed;
             p.since_ground += stop.consumed;
-            try images.boundCount(p, stop.consumed);
+            try images.boundCount(p, alternate, stop.consumed);
             if (stop.reached & c.GHOSTTY_TERMINAL_BOUNDARY_OSC_START != 0) {
                 p.maybe_osc = true;
                 try f.lend();

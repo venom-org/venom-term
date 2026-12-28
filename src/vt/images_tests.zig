@@ -217,6 +217,24 @@ test "a flood of tiny images or placements stays bounded, in one feed" {
     }
 }
 
+test "a flood of placements stays bounded when every count falls on the other screen" {
+    var vt = try init(.{});
+    defer vt.deinit();
+    try send(vt, "a=t,f=24,i=1,", 1, 1, 1);
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(a);
+    for (0..15) |round| {
+        for (0..800) |n| try bytes.print(a, "\x1b_Ga=p,i=1,C=1,q=2,p={d}\x1b\\", .{round * 800 + n + 1});
+        try bytes.appendSlice(a, "\x1b[?47h\x1b_X");
+        try bytes.appendNTimes(a, 'x', 33_000);
+        try bytes.appendSlice(a, "\x1b\\\x1b[?47l");
+    }
+    try vt.feed(bytes.items);
+    const list = try live(vt);
+    defer a.free(list);
+    try testing.expect(list.len < 8000);
+}
+
 test "a placement's cells, offsets, source and order" {
     var vt = try init(.{});
     defer vt.deinit();

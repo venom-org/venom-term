@@ -77,8 +77,9 @@ pub const Impl = struct {
     /// Byte buffers libghostty holds. Each stored image owns one, so this
     /// bounds their number, which libghostty does not tell.
     byte_buffers: usize = 0,
-    /// Bytes of escape sequences since `boundCount` last ran.
-    uncounted_bytes: usize = 0,
+    /// Bytes of escape sequences written to each screen, primary and
+    /// alternate, since `boundCount` last counted it.
+    uncounted_bytes: [2]usize = @splat(0),
     // Row damage for Vt.changes, created on first use.
     render: c.GhosttyRenderState = null,
     render_rows: c.GhosttyRenderStateRowIterator = null,
@@ -177,6 +178,12 @@ pub const Impl = struct {
         try check(c.ghostty_snapshot_encode_alloc(self.terminal, &self.ca, &bytes, &len));
         defer c.ghostty_free(&self.ca, bytes, len);
         return allocator.dupe(u8, bytes[0..len]);
+    }
+    pub fn onAlternate(self: *Impl) bool {
+        return self.get(
+            c.GhosttyTerminalScreen,
+            c.GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN,
+        ) == c.GHOSTTY_TERMINAL_SCREEN_ALTERNATE;
     }
     pub fn endHistory(self: *Impl) void {
         const h = self.history orelse return;

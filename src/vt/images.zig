@@ -7,6 +7,7 @@ const std = @import("std");
 const c = @import("ghostty_c");
 const core = @import("core.zig");
 const png = @import("png.zig");
+const scrollback = @import("scrollback.zig");
 const Impl = core.Impl;
 const Error = core.Error;
 const check = core.check;
@@ -123,21 +124,30 @@ pub fn abandonLoad(p: *Impl) void {
 /// free, but libghostty walks every placement for each new one.
 pub const max_count = 4096;
 /// Bytes of escape sequences between two counts. The shortest command that
-/// adds one is over 20 bytes, so no more than about 1,500 come in between.
+/// adds one is over 10 bytes, so no more than about 3,000 come in between.
 pub const count_interval = 32 * 1024;
 
-/// Counts what is stored once `count_interval` bytes went by, and deletes
-/// every image when a program went over `max_count`: libghostty offers no way
-/// to find the oldest. `bytes` were just written.
-pub fn boundCount(p: *Impl, bytes: usize) Error!void {
+/// Counts what is stored once `count_interval` bytes went to a screen, and
+/// deletes every image when a program went over `max_count`: libghostty offers
+/// no way to find the oldest. `bytes` were just written, with the alternate
+/// screen active before them or not. Placements can be counted on the active
+/// screen only, so a count due on the other one waits until it is back.
+pub fn boundCount(p: *Impl, alternate: bool, bytes: usize) Error!void {
     if (p.image_bytes == 0) return;
-    p.uncounted_bytes += bytes;
-    if (p.uncounted_bytes < count_interval) return;
-    p.uncounted_bytes = 0;
-    if (p.byte_buffers <= max_count and try placementCount(p) <= max_count) return;
+    p.uncounted_bytes[@intFromBool(alternate)] += bytes;
+    const uncounted = &p.uncounted_bytes[@intFromBool(p.onAlternate())];
+    if (uncounted.* < count_interval) return;
+    uncounted.* = 0;
+    if (!tooManyBuffers(p) and try placementCount(p) <= max_count) return;
     const limit = p.image_bytes;
     try setLimit(p, 0);
     try setLimit(p, limit);
+}
+
+/// A compressed page of history is a byte buffer too, and no image.
+fn tooManyBuffers(p: *Impl) bool {
+    return p.byte_buffers > max_count and
+        p.byte_buffers - max_count > scrollback.usage(p.terminal).primary_pages;
 }
 
 /// Placements stored for the active screen, in view or not. A program adds
