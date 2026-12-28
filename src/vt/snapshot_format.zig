@@ -377,17 +377,28 @@ pub const Chunker = struct {
         return if (following.tag == .kitty_image_page_placements) following.end() else page.end();
     }
 
+    /// Goes on at the next run, if there is one.
+    fn nextRun(self: *Chunker) void {
+        if (self.later.len == 0) return;
+        self.at = self.later[0].start;
+        self.end = self.later[0].end;
+        self.later = self.later[1..];
+    }
+
     /// The next chunk of at most `max_bytes` bytes, or of one record when a
     /// single record is larger. A PAGE stays together with its placements,
     /// and the pixels of images on screen never share a chunk with history.
     pub fn next(self: *Chunker, max_bytes: usize) Error!?Chunk {
         if (self.done) return null;
+        // `limit` may have left nothing in the first run.
+        if (self.at == self.end) self.nextRun();
         const start = self.at;
         var rows: u64 = 0;
         while (self.at < self.end) {
             const h = recordAt(self.bytes, self.at) orelse return error.InvalidSnapshot;
             const taken = self.at > start;
-            if (taken and h.tag != .kitty_image_page_placements and h.end() - start > max_bytes) break;
+            const whole = if (h.tag == .page) self.pageEnd(h) else h.end();
+            if (taken and h.tag != .kitty_image_page_placements and whole - start > max_bytes) break;
             if (taken and h.start == self.history_start) break;
             switch (h.tag) {
                 .history => self.screen_key = try readU16(self.bytes, h, 0),
@@ -401,11 +412,7 @@ pub const Chunker = struct {
         const chunk = self.bytes[start..self.at];
         const on_screen = chunk.len > 0 and self.at <= self.history_start;
         if (self.at == self.end) {
-            if (self.later.len > 0) {
-                self.at = self.later[0].start;
-                self.end = self.later[0].end;
-                self.later = self.later[1..];
-            } else self.done = true;
+            if (self.later.len > 0) self.nextRun() else self.done = true;
         }
         const end_row = self.end_row;
         if (rows > end_row or rows > std.math.maxInt(u32)) return error.InvalidSnapshot;

@@ -488,6 +488,8 @@ fn limited(src: Vt, max_rows: u64, max_page_bytes: usize) !struct { vt: Vt, rows
     while (try stream.nextHistory(2048)) |chunk| {
         try testing.expect(!last);
         last = chunk.last;
+        // Only the end may say nothing.
+        try testing.expect(last or chunk.bytes.len > 0);
         labelled += chunk.rows;
         added += try dst.feedHistory(chunk.bytes);
     }
@@ -578,6 +580,30 @@ test "a snapshot with less history shows the images of every row it has" {
     defer dst.deinit();
     try testing.expectEqual(0, copy.rows);
     try expectSameImages(vt, dst);
+}
+
+test "a chunk with rows keeps to the size asked for, with its placements" {
+    var vt = try init(.{ .scrollback_lines = 5000 });
+    defer vt.deinit();
+    try send(vt, "a=t,f=24,i=1,", 1, 1, 1);
+    for (0..3000) |i| {
+        if (i % 3 == 0) try vt.feed("\x1b_Ga=p,C=1,q=2,i=1\x1b\\");
+        try vt.feed("line\r\n");
+    }
+    var with_rows: usize = 0;
+    var max_bytes: usize = 4096;
+    while (max_bytes < 200_000) : (max_bytes += 500) {
+        errdefer std.debug.print("at most {d} bytes\n", .{max_bytes});
+        var stream = try vt.streamSnapshot(a);
+        defer stream.deinit(a);
+        try stream.limitHistory(a, 10_000, max_bytes);
+        while (try stream.nextHistory(max_bytes)) |chunk| {
+            if (chunk.rows == 0) continue;
+            with_rows += 1;
+            try testing.expect(chunk.bytes.len <= max_bytes);
+        }
+    }
+    try testing.expect(with_rows > 0);
 }
 
 test "a snapshot of the alternate screen brings what the primary screen shows, not its history" {
