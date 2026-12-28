@@ -650,7 +650,7 @@ test "query replies: DA1, XTVERSION, TN, color scheme" {
         vt.setReplies(.{ .xtversion = &@as([65]u8, @splat('x')) }),
     );
 }
-test "Kitty graphics are off: the query gets no reply, DA1 still answers" {
+test "without an image limit the graphics query gets no reply, DA1 still answers" {
     // How programs feature-test: a graphics query, then DA1. A terminal
     // without the protocol answers only DA1.
     const probe = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c";

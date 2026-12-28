@@ -6,6 +6,7 @@ const std = @import("std");
 const c = @import("ghostty_c");
 const Vt = @import("root.zig").Vt;
 const History = @import("streamed.zig").History;
+const images = @import("images.zig");
 const scrollback = @import("scrollback.zig");
 
 pub const Error = error{
@@ -32,17 +33,9 @@ pub fn point(x: u16, y: u32) c.GhosttyPoint {
         .value = .{ .coordinate = .{ .x = x, .y = y } },
     };
 }
-/// Screens do not draw images, so the Kitty graphics protocol is off: a
-/// storage limit of 0 drops every graphics command, the query included,
-/// so a program that feature-tests sees no support instead of `OK`.
-pub fn disableKittyImages(terminal: c.GhosttyTerminal) Error!void {
-    const none: u64 = 0;
-    try check(c.ghostty_terminal_set(
-        terminal,
-        c.GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT,
-        &none,
-    ));
-}
+/// The Vt this thread is feeding, for the callbacks that libghostty calls
+/// without saying for which terminal.
+pub threadlocal var feeding: ?*Impl = null;
 
 /// Change generations are unique across every Vt, so a view that last
 /// drew a freed Vt never mistakes a new one at the same address for it.
@@ -74,6 +67,19 @@ pub const Impl = struct {
     // Set when a clipboard read returns unanswered: libghostty then answers
     // OSC 52 with an empty clipboard, which `writePty` drops.
     drop_clipboard_reply: bool = false,
+    // Images (images.zig).
+    image_bytes: u64 = 0,
+    image_replies: bool = true,
+    /// The largest byte buffer allocated during a feed, and whether one was
+    /// refused since the last `abandonLoad`.
+    max_image_alloc: usize = std.math.maxInt(usize),
+    alloc_refused: bool = false,
+    /// Byte buffers libghostty holds. Each stored image owns one, so this
+    /// bounds their number, which libghostty does not tell.
+    byte_buffers: usize = 0,
+    /// Bytes of escape sequences written to each screen, primary and
+    /// alternate, since `boundCount` last counted it.
+    uncounted_bytes: [2]usize = @splat(0),
     // Row damage for Vt.changes, created on first use.
     render: c.GhosttyRenderState = null,
     render_rows: c.GhosttyRenderStateRowIterator = null,
@@ -83,6 +89,7 @@ pub const Impl = struct {
 
     /// A new state with no terminal yet: the caller makes or decodes one.
     pub fn create(allocator: std.mem.Allocator, callbacks: Vt.Callbacks) Error!*Impl {
+        images.installDecoder();
         const p = try allocator.create(Impl);
         p.* = .{ .allocator = allocator, .callbacks = callbacks };
         p.ca = .{ .ctx = p, .vtable = &allocator_vtable };
@@ -171,6 +178,12 @@ pub const Impl = struct {
         try check(c.ghostty_snapshot_encode_alloc(self.terminal, &self.ca, &bytes, &len));
         defer c.ghostty_free(&self.ca, bytes, len);
         return allocator.dupe(u8, bytes[0..len]);
+    }
+    pub fn onAlternate(self: *Impl) bool {
+        return self.get(
+            c.GhosttyTerminalScreen,
+            c.GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN,
+        ) == c.GHOSTTY_TERMINAL_SCREEN_ALTERNATE;
     }
     pub fn endHistory(self: *Impl) void {
         const h = self.history orelse return;
@@ -314,6 +327,16 @@ pub const Impl = struct {
         );
     }
 
+    /// Takes over the cell size a decoded snapshot carries: the program sized
+    /// its images by it.
+    pub fn adoptCellSize(self: *Impl) void {
+        self.cell = .{
+            .width = self.get(u32, c.GHOSTTY_TERMINAL_DATA_WIDTH_PX) /
+                self.get(u16, c.GHOSTTY_TERMINAL_DATA_COLS),
+            .height = self.get(u32, c.GHOSTTY_TERMINAL_DATA_HEIGHT_PX) /
+                self.get(u16, c.GHOSTTY_TERMINAL_DATA_ROWS),
+        };
+    }
     pub fn setReplies(self: *Impl, replies: Vt.Replies) Error!void {
         if (replies.xtversion.len > self.xtversion_buf.len) return error.InvalidValue;
         const name: c.GhosttyString = .{
@@ -355,6 +378,8 @@ pub const Impl = struct {
         var decoder: c.GhosttySnapshotDecoder = null;
         try check(c.ghostty_snapshot_decoder_new_buf(&self.ca, &decoder, snap.ptr, snap.len));
         defer c.ghostty_snapshot_decoder_free(decoder);
+        // Its reader wants text.
+        try setDecoderImageLimit(decoder, 0);
         var scratch: c.GhosttyTerminal = null;
         try check(c.ghostty_snapshot_decoder_decode(decoder, &scratch));
         errdefer c.ghostty_terminal_free(scratch);
@@ -369,13 +394,15 @@ pub const Impl = struct {
         return scratch;
     }
 };
-/// The options every snapshot decoder of a Vt gets: the continuation limit,
-/// and continuation bytes and compressed history kept.
+/// The options every snapshot decoder of a Vt gets: the continuation and
+/// image limits, and continuation bytes and compressed history kept.
 pub fn setDecoderOptions(
     decoder: c.GhosttySnapshotDecoder,
     continuation_bytes: *const usize,
+    image_bytes: u64,
 ) Error!void {
     const enabled = true;
+    try setDecoderImageLimit(decoder, image_bytes);
     try check(c.ghostty_snapshot_decoder_set(
         decoder,
         c.GHOSTTY_SNAPSHOT_DECODER_OPT_MAX_CONTINUATION_BYTES,
@@ -390,6 +417,13 @@ pub fn setDecoderOptions(
         decoder,
         c.GHOSTTY_SNAPSHOT_DECODER_OPT_COMPRESS_HISTORY,
         &enabled,
+    ));
+}
+fn setDecoderImageLimit(decoder: c.GhosttySnapshotDecoder, limit: u64) Error!void {
+    try check(c.ghostty_snapshot_decoder_set(
+        decoder,
+        c.GHOSTTY_SNAPSHOT_DECODER_OPT_KITTY_IMAGE_STORAGE_LIMIT,
+        &limit,
     ));
 }
 pub fn getData(comptime T: type, terminal: c.GhosttyTerminal, key: c.GhosttyTerminalData) T {
@@ -417,7 +451,16 @@ pub fn fromContext(ctx: ?*anyopaque) *Impl {
     return @ptrCast(@alignCast(ctx.?));
 }
 fn alloc(ctx: ?*anyopaque, len: usize, alignment: u8, ret: usize) callconv(.c) ?*anyopaque {
-    return fromContext(ctx).allocator.rawAlloc(len, @fromBackingInt(@intCast(alignment)), ret);
+    const p = fromContext(ctx);
+    // Pages and other structures are aligned: only byte buffers, which hold
+    // what a program sent, are bounded.
+    if (len > p.max_image_alloc and alignment == 0 and feeding == p) {
+        p.alloc_refused = true;
+        return null;
+    }
+    const memory = p.allocator.rawAlloc(len, @fromBackingInt(@intCast(alignment)), ret);
+    if (memory != null and alignment == 0) p.byte_buffers += 1;
+    return memory;
 }
 fn free(
     ctx: ?*anyopaque,
@@ -426,7 +469,9 @@ fn free(
     alignment: u8,
     ret: usize,
 ) callconv(.c) void {
-    fromContext(ctx).allocator.rawFree(
+    const p = fromContext(ctx);
+    if (alignment == 0) p.byte_buffers -= 1;
+    p.allocator.rawFree(
         @as([*]u8, @ptrCast(memory.?))[0..len],
         @fromBackingInt(@intCast(alignment)),
         ret,

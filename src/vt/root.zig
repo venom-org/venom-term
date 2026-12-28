@@ -2,8 +2,8 @@
 //!
 //! `Vt` is the whole public API. Its larger parts live in their own files
 //! and `Vt` re-exports them: streamed snapshots (`streamed.zig`), the `vt`
-//! replay (`replay.zig`), plain text (`plain.zig`) and input encoding
-//! (`input_encode.zig`). `feed` writes through `feed.zig`. The state behind
+//! replay (`replay.zig`), plain text (`plain.zig`), images (`images.zig`)
+//! and input encoding (`input_encode.zig`). `feed` writes through `feed.zig`. The state behind
 //! a Vt is `core.zig`.
 const std = @import("std");
 const c = @import("ghostty_c");
@@ -13,9 +13,9 @@ const core = @import("core.zig");
 const feed_loop = @import("feed.zig");
 const format = @import("snapshot_format.zig");
 const hooks = @import("hooks.zig");
+const images = @import("images.zig");
 const input_encode = @import("input_encode.zig");
 const plain = @import("plain.zig");
-const png = @import("png.zig");
 const replay = @import("replay.zig");
 const scrollback = @import("scrollback.zig");
 const streamed = @import("streamed.zig");
@@ -59,6 +59,11 @@ pub const Vt = struct {
         /// One cell's size in pixels, for XTWINOPS size reports and the
         /// terminal's pixel size. Zero when unknown.
         cell: CellSize = .{},
+        /// Bytes of image pixels to store for each screen, primary and
+        /// alternate; the oldest images go first. Zero turns the Kitty
+        /// graphics protocol off. Images need `cell` too: without it they
+        /// cover no cells.
+        image_bytes: u64 = 0,
     };
     pub const CellSize = struct { width: u32 = 0, height: u32 = 0 };
     /// What the terminal says about itself when a program asks. Local to
@@ -154,6 +159,8 @@ pub const Vt = struct {
     pub const Snapshot = struct {
         bytes: []u8,
         continuation_bytes: usize,
+        /// The image limit `restore` gives the new Vt.
+        image_bytes: u64 = 0,
         epoch: u64,
         oldest: u64,
         pub fn deinit(self: Snapshot, allocator: std.mem.Allocator) void {
@@ -196,6 +203,10 @@ pub const Vt = struct {
         rows: []const u64,
     };
 
+    // Images (images.zig).
+    pub const Image = images.Image;
+    pub const ImagePlacement = images.Placement;
+
     // Streamed `ghostty_format` snapshots (streamed.zig).
     pub const Ready = streamed.Ready;
     pub const HistoryChunk = streamed.HistoryChunk;
@@ -237,7 +248,8 @@ pub const Vt = struct {
             c.GHOSTTY_TERMINAL_OPT_CONTINUATION_MAX_BYTES,
             &options.continuation_bytes,
         ));
-        try core.disableKittyImages(p.terminal);
+        try images.setLimit(p, options.image_bytes);
+        try images.refuseFiles(p);
         // DECSCUSR cannot ask for a hollow block, so as the default shape it
         // marks a cursor the program never shaped (see `cursorShape`).
         const unshaped: c.GhosttyCursorStyle = c.GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW;
@@ -362,6 +374,43 @@ pub const Vt = struct {
     pub fn cellSize(self: Vt) CellSize {
         return self.state().cell;
     }
+    /// Changes `Options.image_bytes`. A lower limit deletes the oldest
+    /// images that no longer fit, zero all of them.
+    pub fn setImageLimit(self: Vt, bytes: u64) Error!void {
+        try images.setLimit(self.state(), bytes);
+    }
+    /// Whether graphics commands are answered through `write_pty`; on in a
+    /// new or restored Vt. Off, images are stored all the same, but the
+    /// program sees a terminal without the protocol.
+    pub fn setImageReplies(self: Vt, on: bool) void {
+        self.state().image_replies = on;
+    }
+    /// The images in the rows from absolute row `top` on, as many rows as
+    /// the screen has, in drawing order. `rows().active` is the live view;
+    /// a later `top` counts as that. Images whose pixels have not arrived
+    /// are left out. Free the slice with `allocator`.
+    pub fn imagePlacements(
+        self: Vt,
+        allocator: std.mem.Allocator,
+        epoch: u64,
+        top: u64,
+    ) Error![]ImagePlacement {
+        const bounds = self.rows();
+        if (epoch != bounds.epoch or top < bounds.oldest) return error.StaleRows;
+        return images.placements(self.state(), allocator, bounds.active -| top);
+    }
+    /// A value that changes whenever the live view's `imagePlacements` may
+    /// have. Folds row damage like `changes`.
+    pub fn imageGeneration(self: Vt) Error!u64 {
+        try self.state().syncChanges();
+        return images.generation(self.state());
+    }
+    /// The active screen's image `id`, from an `ImagePlacement`. Null when
+    /// it is gone or its pixels have not arrived. Its `generation` says
+    /// whether the pixels are ones already seen.
+    pub fn image(self: Vt, id: u32) Error!?Image {
+        return images.image(self.state(), id);
+    }
     pub fn size(self: Vt) Size {
         return .{
             .cols = self.state().get(u16, c.GHOSTTY_TERMINAL_DATA_COLS),
@@ -470,6 +519,7 @@ pub const Vt = struct {
             .epoch = p.epoch,
             .oldest = p.oldest,
             .continuation_bytes = p.get(usize, c.GHOSTTY_TERMINAL_DATA_CONTINUATION_MAX_BYTES),
+            .image_bytes = p.image_bytes,
         };
     }
     /// Creates an independent terminal. Callback configuration is local, never restored.
@@ -487,7 +537,7 @@ pub const Vt = struct {
         ));
         defer c.ghostty_snapshot_decoder_free(decoder);
         if (snap.continuation_bytes == 0) return error.InvalidSnapshot;
-        try core.setDecoderOptions(decoder, &snap.continuation_bytes);
+        try core.setDecoderOptions(decoder, &snap.continuation_bytes, snap.image_bytes);
         try check(c.ghostty_snapshot_decoder_decode(decoder, &p.terminal));
         errdefer c.ghostty_terminal_free(p.terminal);
         const total = p.get(usize, c.GHOSTTY_TERMINAL_DATA_TOTAL_ROWS);
@@ -497,7 +547,9 @@ pub const Vt = struct {
             0
         else
             core.continuationLen(p.terminal);
-        try core.disableKittyImages(p.terminal);
+        try images.setLimit(p, snap.image_bytes);
+        try images.refuseFiles(p);
+        p.adoptCellSize();
         try p.restoreModeDefaults();
         // A snapshot from an older Vt may carry only the line limit.
         try scrollback.apply(p.terminal);
@@ -726,7 +778,8 @@ test {
     _ = scrollback;
     _ = streamed;
     _ = format;
-    _ = png;
+    _ = images;
+    _ = @import("images_tests.zig");
     _ = @import("tests.zig");
     _ = @import("feed_tests.zig");
     _ = @import("streamed_tests.zig");

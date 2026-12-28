@@ -142,9 +142,47 @@ when one feed contains erasure and later output. Cell reads use Ghostty
 grid references. Neither path should be polled on a frame timer; draw only
 after changes. A future optimized render iterator can preserve the API.
 
+### Images
+
+A Vt can store the images programs send with the Kitty graphics protocol.
+`Options.image_bytes` is how many bytes of pixels it keeps for each of the two
+screens; the oldest images go first. Zero, the default, turns the protocol off.
+`setImageLimit(bytes)` changes it later, and zero then deletes every image.
+
+- Programs send pixels in the command itself, as RGB, RGBA or PNG. Files,
+  temporary files and shared memory are refused with an error.
+- A PNG is refused before memory for its pixels is allocated when it does not
+  fit the limit or has a side over 10,000 pixels. Other data is bounded while
+  it is read: a feed never allocates a byte buffer over one and a half times
+  the limit, or 96 MiB if that is more.
+- A Vt holds about 4,096 images and as many placements at most, whatever their
+  size. A program that goes over loses all its images.
+- `setImageReplies(false)` holds back the answers to graphics commands, the
+  query included, while images are still stored. Use it while nothing can show
+  them.
+- Images need the pane's cell size (`Options.cell`, `setCellSize`): it decides
+  how many cells one covers. Without it they cover none. A changed cell size
+  starts no epoch.
+- `imagePlacements(allocator, epoch, top)` returns the images in the rows from
+  absolute row `top` on, as many rows as the screen has, in drawing order. Pass
+  `rows().active` for the live view, or an older row for a view scrolled back.
+  A `Placement`'s `row` counts from `top` and is negative when the image starts
+  above it. Placeholder cells that a program prints count as placements too.
+- `image(id)` returns the size, format and pixels of one image, borrowed until
+  the Vt changes. Its `generation` changes with its pixels and is unique in the
+  process, so it can name a copy kept elsewhere.
+- `imageGeneration()` changes whenever the live view's placements may have.
+- Animations show their current frame and do not play.
+
+A snapshot carries the images, and `restore` keeps them and the limit. A
+streamed one brings the pixels with the history chunks; until they arrive
+`image` returns null and `imagePlacements` leaves the image out. Set
+`DecoderOptions.image_bytes`, or `PaneStream.image_bytes`, to receive them.
+
 ### Snapshots
 
-`snapshot(allocator)` returns an owning `{bytes, epoch, oldest, continuation_bytes}` Snapshot.
+`snapshot(allocator)` returns an owning `{bytes, epoch, oldest,
+continuation_bytes, image_bytes}` Snapshot.
 Release it with `snapshot.deinit(allocator)`. `Vt.restore(allocator, snapshot,
 callbacks)` creates an independent owning Vt and copies/decodes state. It
 retains no reference to the Snapshot, so the Snapshot may be freed immediately.
@@ -156,8 +194,8 @@ first input. If a sequence exceeds the configured continuation limit,
 encoding can fail; callers must retry at a later usable boundary.
 
 The bytes are an opaque, **unstable**, pinned Ghostty snapshot format.
-The epoch, oldest-row and continuation-limit metadata must travel alongside
-the bytes. Restore retains continuation tracking and compresses decoded history.
+The epoch, oldest-row, continuation-limit and image-limit metadata must travel
+alongside the bytes. Restore takes the cell size from the bytes. It retains continuation tracking and compresses decoded history.
 For streaming to clients use the pane-stream API below. There is no persistent
 on-disk format. Only restore snapshots from a trusted peer using the same pin.
 Do not use this decoder as an unrestricted upload endpoint.
@@ -320,8 +358,9 @@ Callbacks must not reenter any API on the same Vt.
 
 - `write_pty(context, bytes)` carries terminal query replies in stream order.
   Wire this to the pane's serialized PTY writer so terminal queries work.
-  Kitty graphics are off, so a graphics query gets no reply: a program that
-  sends it with DA1 sees only the DA1 reply and knows images are unsupported.
+  Without an image limit (see [Images](#images)) a graphics query gets no
+  reply: a program that sends it with DA1 sees only the DA1 reply and knows
+  images are unsupported.
 - `program_status(context, report)` receives validated OSC 7501 observations:
   state, kind, optional progress, id, app, title, message. `failed` represents
   the protocol's `error` state; `clear` requests record removal.
@@ -606,6 +645,7 @@ was negotiated and picks the odd stream IDs.
   carries them as `colors`, each colour `#rrggbb`. A writer sends a change in
   `RESIZE` (with its current size, and `colors: {}` once none are known); it
   needs no resync.
+- `image_bytes`: the image limit of the Vts it builds from snapshots.
 - `setCell(size)`: the host's cell size in pixels, sent as `ATTACH.cell`; null
   or a zero dimension is unknown. A writer sends a change with a `RESYNC`.
 - `requestResync(cause)`: asks for a fresh snapshot. The screen stays until the

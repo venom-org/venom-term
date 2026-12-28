@@ -95,6 +95,7 @@ fn writePty(
     }
     const cb = p.callbacks.write_pty orelse return;
     const bytes = data[0..len];
+    if (!p.image_replies and std.mem.startsWith(u8, bytes, "\x1b_G")) return;
     if (p.query_colors.palette != null) return cb(p.callbacks.context, bytes);
     if (std.mem.startsWith(u8, bytes, osc21)) return filterOsc21(terminal, p, cb, bytes);
     if (!std.mem.startsWith(u8, bytes, osc4)) return cb(p.callbacks.context, bytes);

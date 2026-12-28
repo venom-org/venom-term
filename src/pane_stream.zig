@@ -137,6 +137,9 @@ pub const PaneStream = struct {
     /// The host terminal's cell size in pixels, sent as `ATTACH.cell`.
     /// Set it with `setCell`.
     cell: ?Vt.CellSize = null,
+    /// `Vt.Options.image_bytes` of the Vts built from snapshots, from the next
+    /// snapshot on. Zero, the default, stores no images.
+    image_bytes: u64 = 0,
     /// The colours this client paints the pane in, sent in `ATTACH` and, when
     /// they change, in `RESIZE`. Set it with `setColors`.
     colors: ?Colors = null,
@@ -500,6 +503,9 @@ pub const PaneStream = struct {
         try self.report();
         self.changed();
     }
+    fn newDecoder(self: *PaneStream) !Vt.Decoder {
+        return Vt.Decoder.init(self.a, .{ .image_bytes = self.image_bytes });
+    }
     fn onSnapshot(self: *PaneStream, payload: []const u8) !void {
         if (self.discarding) return;
         if (self.phase != .snapshot or payload.len < wire.snapshot_header) return error.BadFrame;
@@ -511,7 +517,7 @@ pub const PaneStream = struct {
             if (self.decoder) |*d| d.deinit();
             self.decoder = null;
             self.prefix.clearRetainingCapacity();
-            if (self.format == .ghostty) self.decoder = try Vt.Decoder.init(self.a, .{});
+            if (self.format == .ghostty) self.decoder = try self.newDecoder();
         }
         const bytes = payload[wire.snapshot_header..];
         if (self.decoder) |d| try d.feedPrefix(bytes) else try self.prefix.appendSlice(self.a, bytes);
@@ -527,7 +533,7 @@ pub const PaneStream = struct {
             // A snapshot whose prefix fits in no chunk still has a number.
             if (snap < self.snap or self.decoder != null or self.prefix.items.len != 0) return error.BadFrame;
             self.snap = std.math.cast(u32, snap) orelse return error.BadFrame;
-            if (self.format == .ghostty) self.decoder = try Vt.Decoder.init(self.a, .{});
+            if (self.format == .ghostty) self.decoder = try self.newDecoder();
         }
         const meta: Vt.Ready = .{
             .epoch = try req(v, "epoch"),
@@ -592,7 +598,11 @@ pub const PaneStream = struct {
             },
             .vt => {
                 defer self.prefix.clearRetainingCapacity();
-                var live = try Vt.init(self.a, .{ .cols = meta.cols, .rows = meta.rows });
+                var live = try Vt.init(self.a, .{
+                    .cols = meta.cols,
+                    .rows = meta.rows,
+                    .image_bytes = self.image_bytes,
+                });
                 errdefer live.deinit();
                 try live.feed(self.prefix.items);
                 return live;

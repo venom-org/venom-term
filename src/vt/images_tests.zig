@@ -1,0 +1,438 @@
+//! Tests of images in a Vt: limits, refused media, replies, placements in
+//! the live view and in history, and images carried by snapshots.
+const std = @import("std");
+const core = @import("core.zig");
+const Vt = @import("root.zig").Vt;
+const Replies = @import("testing.zig").Replies;
+const testing = std.testing;
+const a = testing.allocator;
+
+const cell: Vt.CellSize = .{ .width = 10, .height = 20 };
+const query = "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\";
+const query_ok = "\x1b_Gi=31;OK\x1b\\";
+
+fn init(options: struct {
+    rows: u16 = 6,
+    scrollback_lines: usize = 1000,
+    image_bytes: u64 = 1 << 20,
+    replies: ?*Replies = null,
+}) !Vt {
+    return Vt.init(a, .{
+        .cols = 40,
+        .rows = options.rows,
+        .scrollback_lines = options.scrollback_lines,
+        .cell = cell,
+        .image_bytes = options.image_bytes,
+        .callbacks = if (options.replies) |r|
+            .{ .context = r, .write_pty = Replies.cb }
+        else
+            .{},
+    });
+}
+
+/// Feed one image of `width` by `height` RGB pixels, all bytes `value`.
+/// `control` holds more keys, each with a comma after it.
+fn send(vt: Vt, control: []const u8, width: usize, height: usize, value: u8) !void {
+    const pixels = try a.alloc(u8, width * height * 3);
+    defer a.free(pixels);
+    @memset(pixels, value);
+    try sendBytes(vt, control, width, height, pixels);
+}
+
+fn sendBytes(vt: Vt, control: []const u8, width: usize, height: usize, payload: []const u8) !void {
+    const encoder = std.base64.standard.Encoder;
+    const text = try a.alloc(u8, encoder.calcSize(payload.len));
+    defer a.free(text);
+    const command = try std.fmt.allocPrint(a, "\x1b_G{s}s={d},v={d};{s}\x1b\\", .{
+        control,
+        width,
+        height,
+        encoder.encode(text, payload),
+    });
+    defer a.free(command);
+    try vt.feed(command);
+}
+
+fn live(vt: Vt) ![]Vt.ImagePlacement {
+    const r = vt.rows();
+    return vt.imagePlacements(a, r.epoch, r.active);
+}
+
+fn expectPixels(vt: Vt, id: u32, value: u8, len: usize) !void {
+    const image = (try vt.image(id)) orelse return error.NoImage;
+    try testing.expectEqual(len, image.pixels.len);
+    try testing.expect(std.mem.allEqual(u8, image.pixels, value));
+}
+
+test "with an image limit the query is answered, on both screens, after RIS and restore" {
+    var r: Replies = .{};
+    defer r.deinit();
+    var vt = try init(.{ .replies = &r });
+    defer vt.deinit();
+    try testing.expectEqualStrings(query_ok, try r.take(vt, query));
+    try vt.feed("\x1bc\x1b[?1049h");
+    try testing.expectEqualStrings(query_ok, try r.take(vt, query));
+    const snap = try vt.snapshot(a);
+    defer snap.deinit(a);
+    var restored = try Vt.restore(a, snap, .{ .context = &r, .write_pty = Replies.cb });
+    defer restored.deinit();
+    try testing.expectEqualStrings(query_ok, try r.take(restored, query));
+}
+
+test "graphics replies can be held back while images are stored" {
+    var r: Replies = .{};
+    defer r.deinit();
+    var vt = try init(.{ .replies = &r });
+    defer vt.deinit();
+    vt.setImageReplies(false);
+    try testing.expectEqualStrings("\x1b[?62;22c", try r.take(vt, query ++ "\x1b[c"));
+    try send(vt, "a=T,f=24,i=1,", 20, 20, 7);
+    try expectPixels(vt, 1, 7, 20 * 20 * 3);
+    vt.setImageReplies(true);
+    try testing.expectEqualStrings(query_ok, try r.take(vt, query));
+}
+
+test "files and shared memory are refused" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // The name a temporary file needs; the pixels are valid.
+    const name = "tty-graphics-protocol-pixel";
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = "abc" });
+    const path = try tmp.dir.realPathFileAlloc(testing.io, name, a);
+    defer a.free(path);
+
+    var r: Replies = .{};
+    defer r.deinit();
+    var vt = try init(.{ .replies = &r });
+    defer vt.deinit();
+    var restored = restored: {
+        const snap = try vt.snapshot(a);
+        defer snap.deinit(a);
+        break :restored try Vt.restore(a, snap, .{ .context = &r, .write_pty = Replies.cb });
+    };
+    defer restored.deinit();
+    for ([_]Vt{ vt, restored }) |each| {
+        for ([_][]const u8{ "", "\x1b[?1049h" }) |before| {
+            try each.feed(before);
+            for ([_][]const u8{ "f", "t", "s" }) |medium| {
+                var buf: [64]u8 = undefined;
+                const control = try std.fmt.bufPrint(&buf, "a=T,f=24,i=1,t={s},", .{medium});
+                r.buf.clearRetainingCapacity();
+                try sendBytes(each, control, 1, 1, path);
+                try testing.expectEqualStrings(
+                    "\x1b_Gi=1;EINVAL: unsupported medium\x1b\\",
+                    r.buf.items,
+                );
+                try testing.expectEqual(null, try each.image(1));
+            }
+        }
+    }
+    try tmp.dir.access(testing.io, name, .{});
+}
+
+test "a PNG is decoded to RGBA, and one over the limit is refused" {
+    const file = @embedFile("testdata/png/rgb-8.png");
+    var r: Replies = .{};
+    defer r.deinit();
+    var vt = try init(.{ .replies = &r });
+    defer vt.deinit();
+    try sendBytes(vt, "a=T,f=100,i=1,", 0, 0, file);
+    try testing.expectEqualStrings("\x1b_Gi=1;OK\x1b\\", r.buf.items);
+    const image = (try vt.image(1)).?;
+    try testing.expectEqual(.rgba, image.format);
+    try testing.expectEqual(11, image.width);
+    try testing.expectEqual(9, image.height);
+    try testing.expectEqual(0xc6e98401, std.hash.Crc32.hash(image.pixels));
+
+    try vt.setImageLimit(11 * 9 * 4 - 1);
+    try testing.expectEqual(null, try vt.image(1));
+    r.buf.clearRetainingCapacity();
+    try sendBytes(vt, "a=T,f=100,i=1,", 0, 0, file);
+    try testing.expectEqualStrings("\x1b_Gi=1;EINVAL: invalid data\x1b\\", r.buf.items);
+    try testing.expectEqual(null, try vt.image(1));
+}
+
+test "the limit drops the oldest images, and zero all of them" {
+    const size = 20 * 20 * 3;
+    var r: Replies = .{};
+    defer r.deinit();
+    var vt = try init(.{ .image_bytes = 2 * size, .replies = &r });
+    defer vt.deinit();
+    for (1..4) |n| {
+        var buf: [32]u8 = undefined;
+        try send(vt, try std.fmt.bufPrint(&buf, "a=t,f=24,i={d},", .{n}), 20, 20, @intCast(n));
+    }
+    try testing.expectEqual(null, try vt.image(1));
+    try expectPixels(vt, 2, 2, size);
+    try expectPixels(vt, 3, 3, size);
+    try vt.setImageLimit(size);
+    try testing.expectEqual(null, try vt.image(2));
+    try expectPixels(vt, 3, 3, size);
+    try vt.setImageLimit(0);
+    try testing.expectEqual(null, try vt.image(3));
+    try testing.expectEqualStrings("", try r.take(vt, query));
+    try vt.setImageLimit(size);
+    try testing.expectEqualStrings(query_ok, try r.take(vt, query));
+}
+
+test "a transfer over the buffer bound is given up, and the next image arrives" {
+    var r: Replies = .{};
+    defer r.deinit();
+    var vt = try init(.{ .replies = &r });
+    defer vt.deinit();
+    core.Impl.of(vt.impl).max_image_alloc = 8 * 1024;
+    // In chunks, as programs send: the first names the image.
+    const chunk: [4096]u8 = @splat('A');
+    try vt.feed("\x1b_Ga=T,f=24,i=1,s=100,v=100,m=1;" ++ chunk ++ "\x1b\\");
+    for (0..8) |_| try vt.feed("\x1b_Gm=1;" ++ chunk ++ "\x1b\\");
+    try vt.feed("\x1b_Gm=0;" ++ chunk ++ "\x1b\\");
+    try testing.expectEqual(null, try vt.image(1));
+    try testing.expect(std.mem.find(u8, r.buf.items, "ENOMEM") != null);
+    try send(vt, "a=T,f=24,i=2,", 10, 10, 5);
+    try expectPixels(vt, 2, 5, 10 * 10 * 3);
+}
+
+test "a flood of tiny images or placements stays bounded, in one feed" {
+    // Ended by ST, and by the ESC of the next command, which never grounds.
+    for ([_][]const u8{ "\x1b\\", "" }) |end| {
+        for ([_][]const u8{ "a=p,i=1,C=1,q=2,p=", "a=t,f=24,s=1,v=1,q=2,i=" }) |command| {
+            var vt = try init(.{});
+            defer vt.deinit();
+            const p = core.Impl.of(vt.impl);
+            try send(vt, "a=t,f=24,i=1,", 1, 1, 1);
+            const buffers = p.byte_buffers;
+            var bytes: std.ArrayList(u8) = .empty;
+            defer bytes.deinit(a);
+            for (2..12_000) |n| try bytes.print(a, "\x1b_G{s}{d};AAAA{s}", .{ command, n, end });
+            try bytes.appendSlice(a, "\x1b\\");
+            try vt.feed(bytes.items);
+            // Far fewer than sent, and images still work.
+            try testing.expect(p.byte_buffers < buffers + 6000);
+            const list = try live(vt);
+            defer a.free(list);
+            try testing.expect(list.len < 6000);
+            try send(vt, "a=T,f=24,i=1,", 10, 20, 5);
+            try expectPixels(vt, 1, 5, 10 * 20 * 3);
+        }
+    }
+}
+
+test "a flood of placements stays bounded when every count falls on the other screen" {
+    var vt = try init(.{});
+    defer vt.deinit();
+    try send(vt, "a=t,f=24,i=1,", 1, 1, 1);
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(a);
+    for (0..15) |round| {
+        for (0..800) |n| try bytes.print(a, "\x1b_Ga=p,i=1,C=1,q=2,p={d}\x1b\\", .{round * 800 + n + 1});
+        try bytes.appendSlice(a, "\x1b[?47h\x1b_X");
+        try bytes.appendNTimes(a, 'x', 33_000);
+        try bytes.appendSlice(a, "\x1b\\\x1b[?47l");
+    }
+    try vt.feed(bytes.items);
+    const list = try live(vt);
+    defer a.free(list);
+    try testing.expect(list.len < 8000);
+}
+
+test "a placement's cells, offsets, source and order" {
+    var vt = try init(.{});
+    defer vt.deinit();
+    try vt.feed("\x1b[2;4H");
+    const before = try vt.imageGeneration();
+    try send(vt, "a=T,f=24,i=1,X=3,Y=4,x=5,y=6,w=20,h=30,C=1,", 40, 40, 1);
+    try send(vt, "a=T,f=24,i=2,z=-1,C=1,", 10, 20, 2);
+    try testing.expect(before != try vt.imageGeneration());
+    const list = try live(vt);
+    defer a.free(list);
+    try testing.expectEqual(2, list.len);
+    try testing.expectEqual(2, list[0].id);
+    try testing.expectEqual(-1, list[0].z);
+    try testing.expectEqual(Vt.ImagePlacement{
+        .id = 1,
+        .generation = (try vt.image(1)).?.generation,
+        .z = 0,
+        .row = 1,
+        .col = 3,
+        .cols = 3,
+        .rows = 2,
+        .x_offset = 3,
+        .y_offset = 4,
+        .width = 20,
+        .height = 30,
+        .source = .{ .x = 5, .y = 6, .width = 20, .height = 30 },
+    }, list[1]);
+}
+
+test "a new cell size moves no rows and changes the cells an image covers" {
+    var vt = try init(.{});
+    defer vt.deinit();
+    try send(vt, "a=T,f=24,i=1,C=1,", 40, 40, 1);
+    const rows = vt.rows();
+    const before = try vt.imageGeneration();
+    try vt.setCellSize(.{ .width = 20, .height = 40 });
+    try testing.expectEqual(rows, vt.rows());
+    try testing.expect(before != try vt.imageGeneration());
+    const list = try live(vt);
+    defer a.free(list);
+    try testing.expectEqual(2, list[0].cols);
+    try testing.expectEqual(1, list[0].rows);
+}
+
+test "images scroll into history with their rows, and a view there finds them" {
+    var vt = try init(.{});
+    defer vt.deinit();
+    try vt.feed("one\r\ntwo\r\n");
+    // Placed at a cell, and with placeholder cells the program prints.
+    try send(vt, "a=T,f=24,i=1,C=1,", 20, 40, 1);
+    try vt.feed("\x1b[10C");
+    try send(vt, "a=T,f=24,i=2,U=1,c=1,r=1,", 10, 20, 2);
+    try vt.feed("\x1b[38;5;2m\u{10EEEE}\u{0305}\u{0305}\x1b[m");
+    for (0..20) |n| {
+        var buf: [16]u8 = undefined;
+        try vt.feed(try std.fmt.bufPrint(&buf, "\r\nline {d}", .{n}));
+    }
+    const r = vt.rows();
+    try testing.expectEqual(1, r.epoch);
+    const none = try live(vt);
+    defer a.free(none);
+    try testing.expectEqual(0, none.len);
+
+    const drawn = try vt.changes();
+    const row_gens = try a.dupe(u64, drawn.rows);
+    defer a.free(row_gens);
+    // Row 2 holds both: at the third row of a view from the top, and one
+    // above a view that starts at row 3.
+    for ([_]struct { top: u64, row: i32, len: usize }{
+        .{ .top = r.oldest, .row = 2, .len = 2 },
+        .{ .top = r.oldest + 3, .row = -1, .len = 1 },
+        .{ .top = r.oldest + 4, .row = 0, .len = 0 },
+    }) |case| {
+        const list = try vt.imagePlacements(a, r.epoch, case.top);
+        defer a.free(list);
+        try testing.expectEqual(case.len, list.len);
+        for (list) |p| {
+            try testing.expectEqual(case.row, p.row);
+            try testing.expectEqual(@as(i32, if (p.id == 1) 0 else 10), p.col);
+        }
+    }
+    // Looking at history is no change of the live view, and hides none.
+    try testing.expectEqual(r, vt.rows());
+    try testing.expectEqualSlices(u64, row_gens, (try vt.changes()).rows);
+    const text = try vt.exportRows(a, r.epoch, r.end - 1, r.end);
+    defer a.free(text);
+    try testing.expect(std.mem.startsWith(u8, text, "line 19"));
+    try vt.feed("\x1b[H!");
+    a.free(try vt.imagePlacements(a, r.epoch, r.active - 1));
+    const after = try vt.changes();
+    try testing.expect(after.rows[0] > row_gens[0]);
+    try testing.expectEqual(row_gens[2], after.rows[2]);
+
+    try testing.expectError(error.StaleRows, vt.imagePlacements(a, r.epoch + 1, r.oldest));
+}
+
+test "images that scroll the screen keep row numbers and the epoch" {
+    var vt = try init(.{ .rows = 50, .scrollback_lines = 400 });
+    defer vt.deinit();
+    try send(vt, "a=t,f=24,i=1,q=2,", 10, 10, 1);
+    // Each image takes 40 rows and the line after it one. In one feed:
+    // nothing but the images says how far it scrolls.
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(a);
+    for (0..200) |n| try bytes.print(a, "\x1b_Ga=p,i=1,c=1,r=40,q=2\x1b\\\r\nL{d}\r\n", .{n});
+    try vt.feed(bytes.items);
+    const r = vt.rows();
+    try testing.expectEqual(1, r.epoch);
+    try testing.expect(r.oldest > 0);
+    var row = r.oldest;
+    while (row < r.end) : (row += 1) {
+        const text = try vt.exportRows(a, r.epoch, row, row + 1);
+        defer a.free(text);
+        if (text[0] != 'L') continue;
+        const end = std.mem.findScalar(u8, text, ' ').?;
+        const n = try std.fmt.parseInt(u64, text[1..end], 10);
+        try testing.expectEqual(n * 41 + 40, row);
+    }
+}
+
+test "a snapshot round trip keeps images, the limit and the cell size" {
+    var vt = try init(.{});
+    defer vt.deinit();
+    try send(vt, "a=T,f=24,i=1,C=1,", 20, 40, 1);
+    try vt.feed("\x1b[?1049h");
+    try send(vt, "a=T,f=24,i=1,C=1,", 10, 20, 2);
+    var snap = try vt.snapshot(a);
+    defer snap.deinit(a);
+    var restored = try Vt.restore(a, snap, .{});
+    defer restored.deinit();
+    try testing.expectEqual(cell, restored.cellSize());
+    try expectPixels(restored, 1, 2, 10 * 20 * 3);
+    try restored.feed("\x1b[?1049l");
+    try expectPixels(restored, 1, 1, 20 * 40 * 3);
+    const list = try live(restored);
+    defer a.free(list);
+    try testing.expectEqual(1, list.len);
+    try testing.expectEqual(2, list[0].cols);
+    try restored.resize(30, 5);
+    try testing.expectEqual(cell, restored.cellSize());
+
+    snap.image_bytes = 0;
+    var without = try Vt.restore(a, snap, .{});
+    defer without.deinit();
+    try testing.expectEqual(null, try without.image(1));
+}
+
+test "a streamed snapshot brings the pixels after the screen" {
+    var vt = try init(.{ .image_bytes = 1 << 20 });
+    defer vt.deinit();
+    try vt.feed("first\r\n");
+    try send(vt, "a=T,f=24,i=1,", 20, 40, 1);
+    for (0..500) |_| try vt.feed("\r\nmore");
+    try send(vt, "a=T,f=24,i=2,C=1,", 100, 20, 2);
+    // An image still on its way goes on where it stopped.
+    try vt.feed("\x1b_Ga=t,f=24,i=3,s=2,v=1,m=1;AQEB\x1b\\");
+
+    for ([_]u64{ 1 << 20, 0 }) |limit| {
+        var stream = try vt.streamSnapshot(a);
+        defer stream.deinit(a);
+        var decoder = try Vt.Decoder.init(a, .{ .image_bytes = limit });
+        var dst = dst: {
+            errdefer decoder.deinit();
+            try decoder.feedPrefix(stream.prefix);
+            break :dst try decoder.ready(stream.ready);
+        };
+        defer dst.deinit();
+        try testing.expectEqual(cell, dst.cellSize());
+        try testing.expectEqual(null, try dst.image(2));
+        const waiting = try live(dst);
+        defer a.free(waiting);
+        try testing.expectEqual(0, waiting.len);
+        const before = try dst.imageGeneration();
+
+        while (try stream.nextHistory(1024)) |chunk| {
+            // In pieces, as a stream with a smaller frame sends them.
+            var rest = chunk.bytes;
+            while (rest.len > 0) {
+                const n = @min(rest.len, 700);
+                _ = try dst.feedHistory(rest[0..n]);
+                rest = rest[n..];
+            }
+        }
+        try testing.expectEqual(vt.rows(), dst.rows());
+        try testing.expect(!dst.historyPending());
+        if (limit == 0) {
+            try testing.expectEqual(null, try dst.image(2));
+            continue;
+        }
+        try testing.expect(before != try dst.imageGeneration());
+        try expectPixels(dst, 2, 2, 100 * 20 * 3);
+        const r = dst.rows();
+        const top = try dst.imagePlacements(a, r.epoch, r.oldest);
+        defer a.free(top);
+        try testing.expectEqual(1, top.len);
+        try testing.expectEqual(1, top[0].id);
+        try testing.expectEqual(1, top[0].row);
+        try dst.feed("\x1b_Gm=0;AQEB\x1b\\");
+        try expectPixels(dst, 3, 1, 2 * 3);
+    }
+}

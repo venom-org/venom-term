@@ -7,6 +7,7 @@ const c = @import("ghostty_c");
 const core = @import("core.zig");
 const format = @import("snapshot_format.zig");
 const hooks = @import("hooks.zig");
+const images = @import("images.zig");
 const Vt = @import("root.zig").Vt;
 const Impl = core.Impl;
 const Error = core.Error;
@@ -68,6 +69,9 @@ pub const SnapshotStream = struct {
 };
 pub const DecoderOptions = struct {
     continuation_bytes: usize = 1024 * 1024,
+    /// `Vt.Options.image_bytes` of the new Vt. The snapshot does not carry
+    /// the sender's; images that do not fit are left out, oldest first.
+    image_bytes: u64 = 0,
     /// Local callbacks for the Vt. Emulating clients leave `write_pty`
     /// unset: only the daemon's Vt answers terminal queries.
     callbacks: Vt.Callbacks = .{},
@@ -82,6 +86,7 @@ pub const Decoder = struct {
         if (options.continuation_bytes == 0) return error.InvalidValue;
         const p = try Impl.create(allocator, options.callbacks);
         errdefer allocator.destroy(p);
+        p.image_bytes = options.image_bytes;
         const h = try allocator.create(History);
         h.* = .{ .vt = p, .continuation_bytes = options.continuation_bytes };
         return .{ .impl = h };
@@ -113,7 +118,7 @@ pub const Decoder = struct {
             meta.oldest > meta.top) return error.InvalidSnapshot;
         const reader: c.GhosttyReader = .{ .read = History.read, .userdata = h };
         try check(c.ghostty_snapshot_decoder_new(&p.ca, &h.decoder, reader));
-        try core.setDecoderOptions(h.decoder, &h.continuation_bytes);
+        try core.setDecoderOptions(h.decoder, &h.continuation_bytes, p.image_bytes);
         check(c.ghostty_snapshot_decoder_ready(h.decoder, &p.terminal)) catch |err| {
             c.ghostty_snapshot_decoder_free(h.decoder);
             h.decoder = null;
@@ -138,6 +143,9 @@ pub const Decoder = struct {
             0
         else
             core.continuationLen(p.terminal);
+        try images.setLimit(p, p.image_bytes);
+        try images.refuseFiles(p);
+        p.adoptCellSize();
         try p.restoreModeDefaults();
         try hooks.install(p);
         try p.reanchor();
