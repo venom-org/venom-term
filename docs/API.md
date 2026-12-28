@@ -228,7 +228,7 @@ moves on.
   `top` is the absolute row of the first row in the prefix (the active area
   plus any history sharing its first page). History is `[oldest, top)`.
 - `nextHistory(max_bytes)` returns the next `HistoryChunk` `{bytes, end_row,
-  rows, last}` or null after the last one. Chunks are split at record
+  rows, last, on_screen}` or null after the last one. Chunks are split at record
   boundaries, newest first. Each covers absolute rows
   `[end_row - rows, end_row)`: the first has `end_row = top`, each next one
   `end_row` = previous `end_row - rows`. `bytes` borrows the stream. A chunk
@@ -239,6 +239,13 @@ moves on.
   cells, and only pages of the active screen count. With the alternate
   screen active, primary-screen history still flows (so the client can
   restore it) but carries 0 rows, and `top == oldest`.
+- `streamSnapshot` returns `error.Unavailable` inside an escape sequence longer
+  than `Options.continuation_bytes`, such as an image sent in one piece. Try
+  again after more output.
+- `on_screen` marks a chunk that holds only pixels of images on screen. These
+  come first and never share a chunk with history: send them whatever history
+  the client asked for. `later_images` on the stream says that pixels of other
+  images follow, so a stream cut short loses more than rows.
 - To honour `ATTACH.history`, stop calling `nextHistory` once `end_row`
   reaches the limit and send `LAST`. If the epoch changes mid-backfill, stop
   and send `LAST|ABORTED`.
@@ -679,6 +686,8 @@ was negotiated and picks the odd stream IDs.
   `RESIZE` (with its current size, and `colors: {}` once none are known); it
   needs no resync.
 - `image_bytes`: the image limit of the Vts it builds from snapshots.
+- `setImages(on)`: whether the host terminal shows images, sent as
+  `ATTACH.images`. A writer sends a change in `RESIZE`, with no resync.
 - `pane_cell`: the pane's cell size, from the server's `RESIZE`. The stream
   gives it to the Vt, which needs it to place images.
 - `setCell(size)`: the host's cell size in pixels, sent as `ATTACH.cell`; null
@@ -687,7 +696,10 @@ was negotiated and picks the odd stream IDs.
   next `READY`, and a second request while one is out does nothing.
 - `recoverBackfill(now_ms)`: call it once per transport turn. After history was
   lost it sends one `RESYNC` with `claim: false`, once the epoch and both sizes
-  have held still for `backfill_settle_ms`, and never on the alternate screen.
+  have held still for `backfill_settle_ms`. With `image_bytes` set, a backfill
+  that stopped early counts as lost images too, even without history. On the
+  alternate screen it asks only for images, and only when that costs the client
+  no history it already has.
   `recoveryDeadline()` says when it must run next.
 - `pendingRows()`: the rows `[low, high)` still expected as `SCROLLBACK`, to
   draw as loading.

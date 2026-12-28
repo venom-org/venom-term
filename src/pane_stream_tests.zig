@@ -1314,3 +1314,100 @@ test "RESIZE carries the pane's cell size, on its own too and for a later vt sna
         "{\"offset\":0,\"cols\":40,\"rows\":4,\"cell\":{\"width\":10}}",
     ));
 }
+
+test "setImages reaches ATTACH, RESIZE and RESYNC" {
+    var pane = try Pane.init(size.cols, size.rows);
+    defer pane.deinit();
+    var c = try PaneStream.init(a, "p0", 1, size, 0);
+    defer c.deinit();
+    try c.setImages(true);
+    try c.attach(null);
+    const has = struct {
+        fn f(s: *const PaneStream, text_: []const u8) bool {
+            const out = s.outbox.items;
+            return out.len == 1 and std.mem.find(u8, out[0].payload, text_) != null;
+        }
+    }.f;
+    try expect(has(&c, "\"images\":true"));
+    clearOutbox(&c);
+    try pane.attached(&c, Vt.vt_format, true);
+    try pane.vtSnapshot(&c, 1);
+    try c.setImages(true);
+    try expectEqual(0, c.outbox.items.len);
+    try c.setImages(false);
+    try expectEqual(Kind.resize, c.outbox.items[0].kind);
+    try expect(has(&c, "\"cols\":40,\"rows\":4,\"images\":false"));
+    clearOutbox(&c);
+    // Off is the default: only a change says it.
+    try c.requestResync(.gap);
+    try expect(!has(&c, "images"));
+    clearOutbox(&c);
+    try c.handle(Kind.resync, "{\"snap\":2}");
+    try pane.vtSnapshot(&c, 2);
+    try c.setImages(true);
+    clearOutbox(&c);
+    try c.requestResync(.gap);
+    try expect(has(&c, "\"images\":true"));
+}
+
+test "backfill recovery: lost images are asked for once, on either screen, with no history to lose" {
+    // `leave`: the program enters the alternate screen after the snapshot, so
+    // a new one would cost the primary rows this client has.
+    for ([_]struct { history: u64, alternate: bool = false, leave: bool = false, asks: bool = true }{
+        .{ .history = 0 },
+        .{ .history = 1000 },
+        .{ .history = 0, .alternate = true },
+        .{ .history = 1000, .alternate = true },
+        .{ .history = 1000, .leave = true, .asks = false },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var pane = try Pane.init(size.cols, size.rows);
+        defer pane.deinit();
+        try pane.vt.setImageLimit(1024);
+        try pane.vt.setCellSize(.{ .width = 10, .height = 20 });
+        if (case.alternate) try pane.writeUnseen("\x1b[?1049h");
+        try pane.writeUnseen("\x1b_Ga=T,f=24,i=7,s=1,v=1;AAAA\x1b\\");
+        var c = try PaneStream.init(a, "p0", 1, size, case.history);
+        defer c.deinit();
+        c.image_bytes = 1024;
+        var s = try liveGhostty(&pane, &c);
+        defer s.deinit(a);
+        clearOutbox(&c);
+        if (case.leave) try pane.write("\x1b[?1049h", &.{&c});
+        try sendScrollback(&c, 1, last | aborted, "");
+        try c.recoverBackfill(0);
+        try c.recoverBackfill(ps.backfill_settle_ms);
+        try expectEqual(@intFromBool(case.asks), c.resyncs);
+        if (!case.asks) continue;
+
+        try sendResync(&c, 2);
+        var s2 = try pane.snapshot(&c, 2, 1024);
+        defer s2.deinit(a);
+        try drainHistory(&c, 2, &s2);
+        try expectEqual(3, (try c.vt.?.image(7)).?.pixels.len);
+        try c.recoverBackfill(10_000);
+        try c.recoverBackfill(20_000);
+        try expectEqual(1, c.resyncs);
+    }
+}
+
+test "backfill recovery: images of the primary screen are asked for after the alternate one, without history too" {
+    var pane = try Pane.init(size.cols, size.rows);
+    defer pane.deinit();
+    try pane.vt.setImageLimit(1024);
+    try pane.vt.setCellSize(.{ .width = 10, .height = 20 });
+    try pane.writeUnseen("\x1b_Ga=T,f=24,i=7,s=1,v=1;AAAA\x1b\\\x1b[?1049h");
+    var c = try PaneStream.init(a, "p0", 1, size, 0);
+    defer c.deinit();
+    c.image_bytes = 1024;
+    var s = try liveGhostty(&pane, &c);
+    defer s.deinit(a);
+    try sendScrollback(&c, 1, last, "");
+    try c.recoverBackfill(0);
+    try c.recoverBackfill(10_000);
+    try expectEqual(0, c.resyncs);
+    try pane.write("\x1b[?1049l", &.{&c});
+    try c.recoverBackfill(20_000);
+    try c.recoverBackfill(20_000 + ps.backfill_settle_ms);
+    try expectEqual(1, c.resyncs);
+}

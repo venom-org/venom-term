@@ -36,6 +36,9 @@ pub const HistoryChunk = struct {
     rows: u32,
     /// The snapshot ends with this chunk.
     last: bool,
+    /// Only pixels of images on screen, which come before all history. Send
+    /// them even to a client that wants no history.
+    on_screen: bool = false,
 };
 
 /// A snapshot split for pane streaming. Owns its bytes; immutable
@@ -45,6 +48,9 @@ pub const SnapshotStream = struct {
     /// payload of the `SNAPSHOT` frames (split them however you like).
     prefix: []const u8,
     ready: Ready,
+    /// Pixels of images that are not on screen follow, with the history or
+    /// after it: more than rows is lost when the history is cut short.
+    later_images: bool,
     // Private.
     bytes: []u8,
     chunker: format.Chunker,
@@ -60,6 +66,7 @@ pub const SnapshotStream = struct {
             .end_row = chunk.end_row,
             .rows = chunk.rows,
             .last = chunk.last,
+            .on_screen = chunk.on_screen,
         };
     }
     pub fn deinit(self: *SnapshotStream, allocator: std.mem.Allocator) void {
@@ -161,10 +168,15 @@ pub const Decoder = struct {
 /// Takes a `ghostty_format` snapshot split for streaming:
 /// the prefix through READY, its row metadata, and history chunks with
 /// absolute row labels. Call it between feeds; the result is independent
-/// of later changes to this Vt.
+/// of later changes to this Vt. `Unavailable`: the Vt is inside an escape
+/// sequence longer than `Vt.Options.continuation_bytes`; after its end there
+/// is a snapshot again.
 pub fn streamSnapshot(vt: Vt, allocator: std.mem.Allocator) Error!SnapshotStream {
     const p = Impl.of(vt.impl);
-    const bytes = try p.encode(allocator);
+    const bytes = p.encode(allocator) catch |err| {
+        const kept = p.get(usize, c.GHOSTTY_TERMINAL_DATA_CONTINUATION_MAX_BYTES);
+        return if (err == error.InvalidValue and p.since_ground > kept) error.Unavailable else err;
+    };
     errdefer allocator.free(bytes);
     const lay = try format.layout(bytes);
     const r = vt.rows();
@@ -184,6 +196,7 @@ pub fn streamSnapshot(vt: Vt, allocator: std.mem.Allocator) Error!SnapshotStream
             .cols = sz.cols,
             .rows = sz.rows,
         },
+        .later_images = lay.later_images,
         .bytes = bytes,
         .chunker = .{
             .bytes = bytes,
@@ -244,6 +257,8 @@ pub const History = struct {
         allocator.destroy(self);
     }
     fn compact(self: *History, upto: usize) void {
+        // A large record arrives in many pieces: don't copy it for each.
+        if (upto == 0) return;
         const keep = self.buf.items[upto..];
         std.mem.copyForwards(u8, self.buf.items[0..keep.len], keep);
         self.buf.items.len = keep.len;
