@@ -331,6 +331,33 @@ test "images scroll into history with their rows, and a view there finds them" {
     try testing.expectError(error.StaleRows, vt.imagePlacements(a, r.epoch + 1, r.oldest));
 }
 
+test "rows count from a top inside the live view" {
+    var vt = try init(.{});
+    defer vt.deinit();
+    // Two cells high from the second row on, then text, then one of a cell.
+    try vt.feed("one\r\n");
+    try send(vt, "a=T,f=24,i=1,C=1,", 20, 40, 1);
+    try vt.feed("\r\n\n\nfive\r\n");
+    try send(vt, "a=T,f=24,i=2,C=1,", 10, 20, 2);
+    const r = vt.rows();
+    try testing.expectEqual(r.oldest, r.active);
+    const Case = struct { top: u64, rows: []const i32 };
+    for ([_]Case{
+        .{ .top = 0, .rows = &.{ 1, 5 } },
+        .{ .top = 1, .rows = &.{ 0, 4 } },
+        .{ .top = 2, .rows = &.{ -1, 3 } },
+        .{ .top = 3, .rows = &.{2} },
+        .{ .top = 5, .rows = &.{0} },
+        .{ .top = 6, .rows = &.{} },
+        .{ .top = 1 << 40, .rows = &.{} },
+    }) |case| {
+        const list = try vt.imagePlacements(a, r.epoch, r.active + case.top);
+        defer a.free(list);
+        try testing.expectEqual(case.rows.len, list.len);
+        for (list, case.rows) |p, row| try testing.expectEqual(row, p.row);
+    }
+}
+
 test "images that scroll the screen keep row numbers and the epoch" {
     var vt = try init(.{ .rows = 50, .scrollback_lines = 400 });
     defer vt.deinit();

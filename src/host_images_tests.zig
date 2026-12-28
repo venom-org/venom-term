@@ -178,6 +178,18 @@ test "an image is clipped to its region, scrolls with its rows and shows in hist
     try b.expectShown(3 * 4, 2, 1);
 }
 
+test "a view that starts below the first live row draws the image at its rows" {
+    const b = try Bench.init();
+    defer b.deinit();
+    b.region.height = 4;
+    try b.pane.feed("a\r\nb\r\nc\r\n");
+    try send(b.pane, "i=1,C=1,", 20, 40, 7);
+    try b.view.scrollTo(b.pane, b.pane.rows().active + 2);
+    _ = try b.frame();
+    // The image is on the fourth row, the second of the view.
+    try b.expectShown(2 * 2, 2, 2);
+}
+
 test "a moved view moves the image without sending it" {
     const b = try Bench.init();
     defer b.deinit();

@@ -389,8 +389,9 @@ pub const Vt = struct {
         self.state().image_replies = on;
     }
     /// The images in the rows from absolute row `top` on, as many rows as
-    /// the screen has, in drawing order. `rows().active` is the live view;
-    /// a later `top` counts as that. Images whose pixels have not arrived
+    /// the screen has, in drawing order. A placement's `row` counts from `top`
+    /// and is negative when it starts above. `rows().active` is the live view;
+    /// a later `top` is a row of it. Images whose pixels have not arrived
     /// are left out. Free the slice with `allocator`.
     pub fn imagePlacements(
         self: Vt,
@@ -400,7 +401,9 @@ pub const Vt = struct {
     ) Error![]ImagePlacement {
         const bounds = self.rows();
         if (epoch != bounds.epoch or top < bounds.oldest) return error.StaleRows;
-        return images.placements(self.state(), allocator, bounds.active -| top);
+        const above = bounds.active -| top;
+        const below = top -| bounds.active;
+        return images.placements(self.state(), allocator, above, below);
     }
     /// A value that changes whenever the live view's `imagePlacements` may
     /// have. Folds row damage like `changes`.
