@@ -15,6 +15,7 @@ const format = @import("snapshot_format.zig");
 const hooks = @import("hooks.zig");
 const input_encode = @import("input_encode.zig");
 const plain = @import("plain.zig");
+const png = @import("png.zig");
 const replay = @import("replay.zig");
 const scrollback = @import("scrollback.zig");
 const streamed = @import("streamed.zig");
@@ -725,6 +726,7 @@ test {
     _ = scrollback;
     _ = streamed;
     _ = format;
+    _ = png;
     _ = @import("tests.zig");
     _ = @import("feed_tests.zig");
     _ = @import("streamed_tests.zig");
