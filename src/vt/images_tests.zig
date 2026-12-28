@@ -192,6 +192,31 @@ test "a transfer over the buffer bound is given up, and the next image arrives" 
     try expectPixels(vt, 2, 5, 10 * 10 * 3);
 }
 
+test "a flood of tiny images or placements stays bounded, in one feed" {
+    // Ended by ST, and by the ESC of the next command, which never grounds.
+    for ([_][]const u8{ "\x1b\\", "" }) |end| {
+        for ([_][]const u8{ "a=p,i=1,C=1,q=2,p=", "a=t,f=24,s=1,v=1,q=2,i=" }) |command| {
+            var vt = try init(.{});
+            defer vt.deinit();
+            const p = core.Impl.of(vt.impl);
+            try send(vt, "a=t,f=24,i=1,", 1, 1, 1);
+            const buffers = p.byte_buffers;
+            var bytes: std.ArrayList(u8) = .empty;
+            defer bytes.deinit(a);
+            for (2..12_000) |n| try bytes.print(a, "\x1b_G{s}{d};AAAA{s}", .{ command, n, end });
+            try bytes.appendSlice(a, "\x1b\\");
+            try vt.feed(bytes.items);
+            // Far fewer than sent, and images still work.
+            try testing.expect(p.byte_buffers < buffers + 6000);
+            const list = try live(vt);
+            defer a.free(list);
+            try testing.expect(list.len < 6000);
+            try send(vt, "a=T,f=24,i=1,", 10, 20, 5);
+            try expectPixels(vt, 1, 5, 10 * 20 * 3);
+        }
+    }
+}
+
 test "a placement's cells, offsets, source and order" {
     var vt = try init(.{});
     defer vt.deinit();

@@ -598,7 +598,11 @@ pub const PaneStream = struct {
             },
             .vt => {
                 defer self.prefix.clearRetainingCapacity();
-                var live = try Vt.init(self.a, .{ .cols = meta.cols, .rows = meta.rows });
+                var live = try Vt.init(self.a, .{
+                    .cols = meta.cols,
+                    .rows = meta.rows,
+                    .image_bytes = self.image_bytes,
+                });
                 errdefer live.deinit();
                 try live.feed(self.prefix.items);
                 return live;

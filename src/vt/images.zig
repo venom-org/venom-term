@@ -118,6 +118,45 @@ pub fn abandonLoad(p: *Impl) void {
     c.ghostty_terminal_vt_write(p.terminal, command, command.len);
 }
 
+/// How many images, and how many placements, a Vt holds at most. The byte
+/// limit does not bound them: an image may be one pixel and a placement is
+/// free, but libghostty walks every placement for each new one.
+pub const max_count = 4096;
+/// Bytes of escape sequences between two counts. The shortest command that
+/// adds one is over 20 bytes, so no more than about 1,500 come in between.
+pub const count_interval = 32 * 1024;
+
+/// Counts what is stored once `count_interval` bytes went by, and deletes
+/// every image when a program went over `max_count`: libghostty offers no way
+/// to find the oldest. `bytes` were just written.
+pub fn boundCount(p: *Impl, bytes: usize) Error!void {
+    if (p.image_bytes == 0) return;
+    p.uncounted_bytes += bytes;
+    if (p.uncounted_bytes < count_interval) return;
+    p.uncounted_bytes = 0;
+    if (p.byte_buffers <= max_count and try placementCount(p) <= max_count) return;
+    const limit = p.image_bytes;
+    try setLimit(p, 0);
+    try setLimit(p, limit);
+}
+
+/// Placements stored for the active screen, in view or not. A program adds
+/// them there only.
+fn placementCount(p: *Impl) Error!usize {
+    if (try storageEmpty(p)) return 0;
+    var it: c.GhosttyKittyGraphicsPlacementIterator = null;
+    try check(c.ghostty_kitty_graphics_placement_iterator_new(&p.ca, &it));
+    defer c.ghostty_kitty_graphics_placement_iterator_free(it);
+    try check(c.ghostty_kitty_graphics_get(
+        try storage(p),
+        c.GHOSTTY_KITTY_GRAPHICS_DATA_PLACEMENT_ITERATOR,
+        @ptrCast(&it),
+    ));
+    var n: usize = 0;
+    while (c.ghostty_kitty_graphics_placement_next(it)) n += 1;
+    return n;
+}
+
 // ---- PNG ----
 
 const Install = enum(u8) { no, running, done };

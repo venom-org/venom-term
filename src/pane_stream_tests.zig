@@ -1265,3 +1265,21 @@ test "prompt rows: a ghostty snapshot plus history replay flags the same rows" {
     try expectEqual(pane.vt.rows(), c.vt.?.rows());
     try expectSamePrompts(pane.vt, c.vt.?, 3000);
 }
+
+test "image_bytes reaches the Vt of either snapshot format" {
+    for ([_][]const u8{ Vt.ghostty_format, Vt.vt_format }) |format| {
+        var pane = try Pane.init(size.cols, size.rows);
+        defer pane.deinit();
+        var c = try PaneStream.init(a, "p0", 1, size, 0);
+        defer c.deinit();
+        c.image_bytes = 1024;
+        try c.attach(null);
+        try pane.attached(&c, format, true);
+        if (c.format == .vt) try pane.vtSnapshot(&c, 1) else {
+            var s = try pane.snapshot(&c, 1, 1024);
+            s.deinit(a);
+        }
+        try pane.write("\x1b_Ga=t,f=24,i=7,s=1,v=1;AAAA\x1b\\", &.{&c});
+        try expectEqual(3, (try c.vt.?.image(7)).?.pixels.len);
+    }
+}

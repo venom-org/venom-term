@@ -74,6 +74,11 @@ pub const Impl = struct {
     /// refused since the last `abandonLoad`.
     max_image_alloc: usize = std.math.maxInt(usize),
     alloc_refused: bool = false,
+    /// Byte buffers libghostty holds. Each stored image owns one, so this
+    /// bounds their number, which libghostty does not tell.
+    byte_buffers: usize = 0,
+    /// Bytes of escape sequences since `boundCount` last ran.
+    uncounted_bytes: usize = 0,
     // Row damage for Vt.changes, created on first use.
     render: c.GhosttyRenderState = null,
     render_rows: c.GhosttyRenderStateRowIterator = null,
@@ -446,7 +451,9 @@ fn alloc(ctx: ?*anyopaque, len: usize, alignment: u8, ret: usize) callconv(.c) ?
         p.alloc_refused = true;
         return null;
     }
-    return p.allocator.rawAlloc(len, @fromBackingInt(@intCast(alignment)), ret);
+    const memory = p.allocator.rawAlloc(len, @fromBackingInt(@intCast(alignment)), ret);
+    if (memory != null and alignment == 0) p.byte_buffers += 1;
+    return memory;
 }
 fn free(
     ctx: ?*anyopaque,
@@ -455,7 +462,9 @@ fn free(
     alignment: u8,
     ret: usize,
 ) callconv(.c) void {
-    fromContext(ctx).allocator.rawFree(
+    const p = fromContext(ctx);
+    if (alignment == 0) p.byte_buffers -= 1;
+    p.allocator.rawFree(
         @as([*]u8, @ptrCast(memory.?))[0..len],
         @fromBackingInt(@intCast(alignment)),
         ret,

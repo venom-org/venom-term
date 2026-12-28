@@ -29,8 +29,8 @@
 //! byte, then libghostty's own parser runs it to ground. It counts two rows
 //! (one it may scroll, one for a new first wrap, since it may move the
 //! cursor). A sequence that scrolls by a parameter (CSI S, the CSI b repeat,
-//! CSI J), or by the height of an image (a string that ST ends, when images
-//! are on), reads the anchor at once, and screen switches, RIS and history
+//! CSI J), or by the height of an image (a string other than an OSC that ST
+//! ends, when images are on), reads the anchor at once, and screen switches, RIS and history
 //! erasure start a new epoch as before. Should the anchor be trimmed anyway,
 //! the Vt starts a new epoch too: row numbers are never wrong, at worst
 //! renumbered.
@@ -180,7 +180,9 @@ const Feed = struct {
         while (p.since_ground != 0 and f.at < f.bytes.len) {
             var stop: c.GhosttyTerminalWriteStop = std.mem.zeroes(c.GhosttyTerminalWriteStop);
             stop.size = @sizeOf(c.GhosttyTerminalWriteStop);
-            const rest = f.bytes[f.at..];
+            // In steps, so that `boundCount` runs between them.
+            const left = f.bytes[f.at..];
+            const rest = left[0..@min(left.len, images.count_interval)];
             const result = c.ghostty_terminal_vt_write_until(
                 p.terminal,
                 rest.ptr,
@@ -191,12 +193,14 @@ const Feed = struct {
             if (result != c.GHOSTTY_NO_VALUE) try check(result);
             f.at += stop.consumed;
             p.since_ground += stop.consumed;
+            try images.boundCount(p, stop.consumed);
             if (stop.reached & c.GHOSTTY_TERMINAL_BOUNDARY_OSC_START != 0) {
                 p.maybe_osc = true;
                 try f.lend();
             }
             if (stop.reached & c.GHOSTTY_TERMINAL_BOUNDARY_GROUND != 0) p.since_ground = 0;
         }
+        const osc = p.maybe_osc;
         if (p.since_ground == 0) p.maybe_osc = false;
         if (p.alloc_refused and p.since_ground == 0) {
             images.abandonLoad(p);
@@ -216,7 +220,7 @@ const Feed = struct {
         const remeasured = (last == 'h' or last == 'l' or last == 'p') and f.measure();
         if (remeasured or after < before or f.units > f.cap or
             last == 'S' or last == 'b' or last == 'J' or
-            (p.image_bytes != 0 and (last == '\\' or last == 0x9c))) try f.settle(false);
+            (p.image_bytes != 0 and !osc and (last == '\\' or last == 0x9c))) try f.settle(false);
     }
 
     /// Reads the anchor: the rows it moved give `oldest`. A lost anchor, or

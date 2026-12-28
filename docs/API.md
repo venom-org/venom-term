@@ -155,6 +155,8 @@ screens; the oldest images go first. Zero, the default, turns the protocol off.
   fit the limit or has a side over 10,000 pixels. Other data is bounded while
   it is read: a feed never allocates a byte buffer over one and a half times
   the limit, or 96 MiB if that is more.
+- A Vt holds about 4,096 images and as many placements at most, whatever their
+  size. A program that goes over loses all its images.
 - `setImageReplies(false)` holds back the answers to graphics commands, the
   query included, while images are still stored. Use it while nothing can show
   them.
