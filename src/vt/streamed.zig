@@ -168,10 +168,15 @@ pub const Decoder = struct {
 /// Takes a `ghostty_format` snapshot split for streaming:
 /// the prefix through READY, its row metadata, and history chunks with
 /// absolute row labels. Call it between feeds; the result is independent
-/// of later changes to this Vt.
+/// of later changes to this Vt. `Unavailable`: the Vt is inside an escape
+/// sequence longer than `Vt.Options.continuation_bytes`; after its end there
+/// is a snapshot again.
 pub fn streamSnapshot(vt: Vt, allocator: std.mem.Allocator) Error!SnapshotStream {
     const p = Impl.of(vt.impl);
-    const bytes = try p.encode(allocator);
+    const bytes = p.encode(allocator) catch |err| {
+        const kept = p.get(usize, c.GHOSTTY_TERMINAL_DATA_CONTINUATION_MAX_BYTES);
+        return if (err == error.InvalidValue and p.since_ground > kept) error.Unavailable else err;
+    };
     errdefer allocator.free(bytes);
     const lay = try format.layout(bytes);
     const r = vt.rows();

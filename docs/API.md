@@ -239,6 +239,9 @@ moves on.
   cells, and only pages of the active screen count. With the alternate
   screen active, primary-screen history still flows (so the client can
   restore it) but carries 0 rows, and `top == oldest`.
+- `streamSnapshot` returns `error.Unavailable` inside an escape sequence longer
+  than `Options.continuation_bytes`, such as an image sent in one piece. Try
+  again after more output.
 - `on_screen` marks a chunk that holds only pixels of images on screen. These
   come first and never share a chunk with history: send them whatever history
   the client asked for. `later_images` on the stream says that pixels of other

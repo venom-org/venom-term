@@ -468,3 +468,18 @@ test "a streamed snapshot keeps the images on screen apart from the history" {
         try testing.expectEqual(case.on_screen, on_screen);
     }
 }
+
+test "a streamed snapshot waits for the end of a sequence too long to keep" {
+    var vt = try Vt.init(a, .{ .cols = 40, .rows = 4, .continuation_bytes = 64 });
+    defer vt.deinit();
+    const half: [40]u8 = @splat('A');
+    try vt.feed("\x1b_Ga=q;");
+    try vt.feed(&half);
+    var stream = try vt.streamSnapshot(a);
+    stream.deinit(a);
+    try vt.feed(&half);
+    try testing.expectError(error.Unavailable, vt.streamSnapshot(a));
+    try vt.feed("\x1b\\");
+    stream = try vt.streamSnapshot(a);
+    stream.deinit(a);
+}
