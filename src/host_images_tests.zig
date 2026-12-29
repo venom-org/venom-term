@@ -402,10 +402,14 @@ test "an image under something else is encoded once, and dropped when no view sh
         try testing.expectEqual(0, count(try b.present(), upload));
         const kept = b.surface.images.by_id.values()[0].upload.?;
         if (first) |ptr| try testing.expectEqual(ptr, kept.ptr) else first = kept.ptr;
+        // What hides it changes on its own.
+        for ([_][]const u8{ "x", "y" }) |text| {
+            try b.surface.put(0, 0, .{ .text = text });
+            _ = try b.present();
+        }
     }
-    // Presents of something else.
-    for (0..2) |i| {
-        try b.surface.put(0, 0, .{ .text = if (i == 0) "x" else "y" });
+    for (0..host_images.max_unsent) |i| {
+        try b.surface.put(0, 0, .{ .text = if (i % 2 == 0) "x" else "y" });
         _ = try b.present();
     }
     try testing.expectEqual(0, b.surface.images.by_id.count());
