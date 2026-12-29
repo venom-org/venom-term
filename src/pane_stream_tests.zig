@@ -754,6 +754,40 @@ test "resync: an overflow from the server abandons old backfill, and late chunks
     try expectEqual(ps.Backfill.pending, c.backfill);
 }
 
+test "roles: a watcher that becomes a writer sends what changed meanwhile after READY" {
+    var pane = try Pane.init(size.cols, size.rows);
+    defer pane.deinit();
+    var c = try PaneStream.init(a, "p0", 1, size, 0);
+    defer c.deinit();
+    try c.attach(null);
+    clearOutbox(&c);
+    try pane.attached(&c, Vt.vt_format, false);
+    try pane.vtSnapshot(&c, 1);
+    try c.viewport(.{ .cols = 50, .rows = 5 });
+    try c.setColors(.{ .bg = .{ 0, 0, 0 } });
+    try c.setImages(true);
+    try expectEqual(@as(usize, 0), c.outbox.items.len);
+
+    try c.handle(
+        Kind.resync,
+        "{\"reason\":\"policy_changed\",\"snap\":2,\"offset\":0,\"input\":true}",
+    );
+    try expectEqual(@as(usize, 0), c.outbox.items.len);
+    try pane.vtSnapshot(&c, 2);
+    try expectEqual(@as(usize, 1), c.outbox.items.len);
+    try expectOut(
+        &c,
+        0,
+        Kind.resize,
+        "{\"cols\":50,\"rows\":5,\"colors\":{\"bg\":\"#000000\"},\"images\":true}",
+    );
+    clearOutbox(&c);
+    // Nothing changed since: the next READY sends nothing.
+    try sendResync(&c, 3);
+    try pane.vtSnapshot(&c, 3);
+    try expectEqual(@as(usize, 0), c.outbox.items.len);
+}
+
 test "resync: S→C RESYNC can renumber below ours after a resume, and revoke the writer role" {
     var pane = try Pane.init(size.cols, size.rows);
     defer pane.deinit();
