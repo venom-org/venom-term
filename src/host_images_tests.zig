@@ -391,6 +391,31 @@ test "a frame drawn over before it was presented is never sent" {
     try testing.expectEqual(2, (try b.hostImage(2, 1)).pixels[0]);
 }
 
+test "an image under something else is encoded once, and dropped when no view shows it" {
+    const b = try Bench.init();
+    defer b.deinit();
+    try send(b.pane, "i=1,C=1,", 20, 20, 7);
+    var first: ?[*]const u8 = null;
+    for (0..3) |_| {
+        try b.view.draw(b.pane, &b.surface, b.region);
+        try b.surface.clear(b.region, .{});
+        try testing.expectEqual(0, count(try b.present(), upload));
+        const kept = b.surface.images.by_id.values()[0].upload.?;
+        if (first) |ptr| try testing.expectEqual(ptr, kept.ptr) else first = kept.ptr;
+    }
+    // Presents of something else.
+    for (0..2) |i| {
+        try b.surface.put(0, 0, .{ .text = if (i == 0) "x" else "y" });
+        _ = try b.present();
+    }
+    try testing.expectEqual(0, b.surface.images.by_id.count());
+    try testing.expectEqual(0, b.surface.images.bytes);
+
+    try b.view.draw(b.pane, &b.surface, b.region);
+    try testing.expectEqual(1, count(try b.present(), upload));
+    try b.expectShown(2, 2, 1);
+}
+
 test "images out of view make room, and one that cannot fit is not drawn" {
     const b = try Bench.init();
     defer b.deinit();

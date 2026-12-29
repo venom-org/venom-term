@@ -260,8 +260,10 @@ pub const HostImages = struct {
         self.frame += 1;
     }
 
-    /// Writes what the frame's cells need on the host. An image drawn over
-    /// before it was ever shown is dropped unsent.
+    /// Writes what the frame's cells need on the host. An image that is wholly
+    /// drawn over is not sent. Its commands are kept while a view goes on
+    /// showing it, or each draw would encode it again, and dropped by the
+    /// first present that no view showed it for.
     pub fn beforeCells(self: *HostImages, w: *std.Io.Writer) !void {
         try self.writeDeletes(w);
         var i: usize = 0;
@@ -269,7 +271,9 @@ pub const HostImages = struct {
             const id = self.by_id.keys()[i];
             const entry = &self.by_id.values()[i];
             if (entry.used != self.frame) {
-                if (entry.upload != null) try self.remove(i) else i += 1;
+                if (entry.upload != null and !self.inUse(entry.used)) {
+                    try self.remove(i);
+                } else i += 1;
                 continue;
             }
             if (entry.upload) |bytes| {
