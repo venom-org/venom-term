@@ -488,6 +488,9 @@ pub const PaneStream = struct {
             Kind.snapshot => try self.onSnapshot(payload),
             Kind.ready => {
                 try self.onReady(payload);
+                // Also what changed while this client only watched, when the
+                // RESYNC before this made it a writer.
+                try self.report();
                 try self.reportCell();
             },
             Kind.pty => try self.onPty(payload),
