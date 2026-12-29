@@ -15,6 +15,9 @@ pub const max_bytes = 256 * 1024 * 1024;
 /// The most images on the host at a time. Each crop of an image is one there,
 /// and a small one hardly counts in bytes.
 pub const max_count = 4096;
+/// For how many presents an unsent image is kept though no view showed it.
+/// Whatever hides it may present too, between two draws of its view.
+pub const max_unsent = 120;
 /// The largest side a terminal takes.
 const max_side = 10_000;
 /// Raw bytes in one command: 4096 of base64, the protocol's limit.
@@ -260,8 +263,10 @@ pub const HostImages = struct {
         self.frame += 1;
     }
 
-    /// Writes what the frame's cells need on the host. An image drawn over
-    /// before it was ever shown is dropped unsent.
+    /// Writes what the frame's cells need on the host. An image that is wholly
+    /// drawn over is not sent. Its commands are kept while a view goes on
+    /// showing it, or each draw would encode it again, and dropped once no
+    /// view did for `max_unsent` presents.
     pub fn beforeCells(self: *HostImages, w: *std.Io.Writer) !void {
         try self.writeDeletes(w);
         var i: usize = 0;
@@ -269,7 +274,9 @@ pub const HostImages = struct {
             const id = self.by_id.keys()[i];
             const entry = &self.by_id.values()[i];
             if (entry.used != self.frame) {
-                if (entry.upload != null) try self.remove(i) else i += 1;
+                if (entry.upload != null and entry.used + max_unsent < self.frame) {
+                    try self.remove(i);
+                } else i += 1;
                 continue;
             }
             if (entry.upload) |bytes| {
