@@ -666,3 +666,13 @@ test "a streamed snapshot waits for the end of a sequence too long to keep" {
     stream = try vt.streamSnapshot(a);
     stream.deinit(a);
 }
+
+test "a vt replay leaves an image out and counts it as encoded" {
+    var vt = try init(.{});
+    defer vt.deinit();
+    try send(vt, "i=1,a=T,f=24,q=2,", 100, 100, 7);
+    const replay = try vt.vtSnapshot(a, .{});
+    defer replay.deinit(a);
+    try testing.expect(replay.bytes.len < 10_000);
+    try testing.expect(replay.encoded > 100 * 100 * 3);
+}
