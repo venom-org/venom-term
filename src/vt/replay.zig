@@ -23,6 +23,9 @@ pub const VtReplay = struct {
     unfinished: usize,
     /// History rows placed before the screen dump, oldest first.
     history_rows: u64,
+    /// Bytes of the snapshot this was made from, with the images and history
+    /// that `bytes` leaves out: they decide what making it cost.
+    encoded: usize,
     pub fn deinit(self: VtReplay, allocator: std.mem.Allocator) void {
         allocator.free(self.bytes);
     }
@@ -64,6 +67,7 @@ pub fn vtSnapshot(
         .bytes = try out.toOwnedSlice(),
         .unfinished = p.since_ground,
         .history_rows = history_rows,
+        .encoded = snap.len,
     };
 }
 /// Errors of the functions that write the replay: `vtSnapshot` maps a
